@@ -2,7 +2,7 @@
 
 All notable changes are documented here.
 
-## Unreleased
+## 3.2.2 - 2026-11-30
 
 - Verify tool activation against the names Pi actually enables. Preserve case-sensitive tool
   identities and respect explicit removals when searching for more tools.
