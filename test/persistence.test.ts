@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -239,6 +240,28 @@ test("profile writes reject stale snapshots instead of replacing newer data", ()
 	}
 });
 
+test("a profile revision binds the actual file bytes before UTF-8 decoding", () => {
+	const dir = tempDir();
+	try {
+		const path = join(dir, "profile.json");
+		const profileBytes = (byte: number) => Buffer.concat([
+			Buffer.from('{"editorNote":"'), Buffer.from([byte]), Buffer.from('"}'),
+		]);
+		const first = profileBytes(0xff);
+		const updated = profileBytes(0xfe);
+		assert.equal(first.toString("utf8"), updated.toString("utf8"), "decoding loses the byte-level difference");
+		writeFileSync(path, first);
+		const { revision } = readStoredProfile(path);
+		writeFileSync(path, updated);
+		assert.throws(() => writeProfileFiles([{
+			path, profile: EMPTY_PROFILE, skillCount: 0, hashes: {}, expectedRevision: revision,
+		}], 3), ConcurrentFileUpdateError);
+		assert.deepEqual(readFileSync(path), updated);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("stored skill hashes preserve an own __proto__ key without mutating the prototype", () => {
 	const dir = tempDir();
 	try {
@@ -360,6 +383,49 @@ test("temporary output resolution validates handles and cleanup honors TTL", () 
 	}
 });
 
+test("a failed expiry deletion keeps the archive expired across later reads", (t) => {
+	const directory = tempDir();
+	try {
+		const id = saveTemporaryOutput("expired output still on disk", { directory, now: 1_000, ttlMs: 100 });
+		assert.ok(id);
+		const digest = id.slice("sko:".length);
+		const payload = join(directory, `${digest}.txt`);
+		const metadata = join(directory, `${digest}.meta.json`);
+		const originalUnlink = fs.unlinkSync;
+		const blocked = t.mock.method(fs, "unlinkSync", (path: Parameters<typeof originalUnlink>[0]) => {
+			if (path === payload) throw Object.assign(new Error("file temporarily locked"), { code: "EPERM" });
+			return originalUnlink(path);
+		});
+		syncBuiltinESMExports();
+		try {
+			assert.equal(resolveTemporaryOutput(id, { directory, now: 1_101 }), undefined);
+			assert.equal(resolveTemporaryOutput(id, { directory, now: 1_102 }), undefined);
+			assert.equal(existsSync(payload), true);
+			assert.equal(existsSync(metadata), true);
+		} finally {
+			blocked.mock.restore();
+			syncBuiltinESMExports();
+		}
+		assert.equal(cleanupTemporaryOutputs({ directory, now: 1_103 }), 1);
+		assert.deepEqual(readdirSync(directory), []);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("resolving an unknown archive handle leaves the storage root uncreated", () => {
+	const root = tempDir();
+	try {
+		const directory = join(root, "outputs");
+		assert.equal(resolveTemporaryOutput(`sko:${"a".repeat(43)}`, { directory }), undefined);
+		assert.equal(existsSync(directory), false);
+		assert.ok(saveTemporaryOutput("first output", { directory }));
+		if (process.platform !== "win32") assert.equal(statSync(directory).mode & 0o777, 0o700);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("default archive lease is seven days and does not depend on the reader TTL", () => {
 	const dir = tempDir();
 	try {
@@ -450,6 +516,46 @@ test("corrupt archive expiry metadata fails closed without deleting the archive"
 		assert.equal(existsSync(join(dir, `${digest}.txt`)), true);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("malformed orphan expiry metadata cannot leave new unleased output on disk", () => {
+	const directory = tempDir();
+	try {
+		const text = "output with an orphaned sidecar";
+		const digest = createHash("sha256").update(text).digest("base64url");
+		const metadata = join(directory, `${digest}.meta.json`);
+		writeFileSync(metadata, "{broken", "utf8");
+		assert.equal(saveTemporaryOutput(text, { directory }), undefined);
+		assert.deepEqual(readdirSync(directory), [`${digest}.meta.json`]);
+		assert.equal(readFileSync(metadata, "utf8"), "{broken");
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("failure to commit a new archive lease cannot publish a readable legacy payload", (t) => {
+	const directory = tempDir();
+	try {
+		const text = "output without committed lease";
+		const digest = createHash("sha256").update(text).digest("base64url");
+		const metadata = join(directory, `${digest}.meta.json`);
+		const originalRename = fs.renameSync;
+		const blocked = t.mock.method(fs, "renameSync", (from: Parameters<typeof originalRename>[0], to: Parameters<typeof originalRename>[1]) => {
+			if (to === metadata) throw Object.assign(new Error("lease replacement failed"), { code: "EPERM" });
+			return originalRename(from, to);
+		});
+		syncBuiltinESMExports();
+		try {
+			assert.equal(saveTemporaryOutput(text, { directory, now: 1_000, ttlMs: 100 }), undefined);
+			assert.equal(resolveTemporaryOutput(`sko:${digest}`, { directory, now: 1_101 }), undefined);
+			assert.deepEqual(readdirSync(directory), []);
+		} finally {
+			blocked.mock.restore();
+			syncBuiltinESMExports();
+		}
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
 	}
 });
 

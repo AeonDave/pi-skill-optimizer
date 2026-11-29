@@ -359,15 +359,37 @@ export function optimizePayload<T>(
     if (catalogOutcome.mode === "replaced") return;
     catalogOutcome = { mode: "native", reason };
   };
-  const inspect = (text: string): string => {
-    if (tagMetadata) return text;
-    const preview = inspectStableSkillCatalog(text, {
+  const excluded = new Set(config.excludeSkills);
+  const visitCatalogs = (text: string, visit: (block: string, skills: Skill[]) => string): string => {
+    if (!tagMetadata && !originalSkills) return visit(text, []);
+    return text.replace(/<available_skills\b[^>]*>([\s\S]*?)<\/available_skills>/gi, (block: string, inner: string) => {
+      if (inner.includes(AUTO_MARKER)) return block;
+      const skills = parseSkills(inner).filter((skill) => !excluded.has(skill.name));
+      if (originalSkills) {
+        for (const skill of skills) {
+          const registered = originalSkills.get(skill.name);
+          if (!registered) {
+            noteFallback("extension-catalog-unregistered");
+            return block;
+          }
+          if (registered.description.trim() !== skill.description
+            || (registered.location && (!skill.location || !sameSourceLocation(registered.location, skill.location)))) {
+            noteFallback("registry-mismatch");
+            return block;
+          }
+        }
+      }
+      return visit(block, skills);
+    });
+  };
+  const inspect = (text: string): string => tagMetadata ? text : visitCatalogs(text, (block) => {
+    const preview = inspectStableSkillCatalog(block, {
       never: config.excludeSkills,
       intentMaxChars: config.intentMaxChars,
     });
     if (preview.skills.length > 0) catalogFloors.push(preview.floorChars);
-    return text;
-  };
+    return block;
+  });
   replaceTextBlocks(source.system, inspect);
   replaceSystemInstruction(source.systemInstruction, inspect);
   if (typeof source.instructions === "string") inspect(source.instructions);
@@ -385,25 +407,7 @@ export function optimizePayload<T>(
 
   const transform = (text: string): string => {
     if (tagMetadata) {
-      const excluded = new Set(config.excludeSkills ?? []);
-      return text.replace(/<available_skills\b[^>]*>([\s\S]*?)<\/available_skills>/gi, (block: string, inner: string) => {
-        // This pass already replaced the block (tag directory or stable index): a second
-        // pass is an identity operation, never a registry-mismatch report against our own output.
-        if (inner.includes(AUTO_MARKER)) return block;
-        const parsed = parseSkills(inner).filter((skill) => !excluded.has(skill.name));
-        // Do not replace an extension-supplied catalog with a resolver that cannot load its entries.
-        if (originalSkills && parsed.some((skill) => !originalSkills.has(skill.name))) {
-          noteFallback("extension-catalog-unregistered");
-          return block;
-        }
-        if (originalSkills && parsed.some((skill) => {
-          const registered = originalSkills.get(skill.name)!;
-          return registered.description.trim() !== skill.description
-            || (!!registered.location && (!skill.location || !sameSourceLocation(registered.location, skill.location)));
-        })) {
-          noteFallback("registry-mismatch");
-          return block;
-        }
+      return visitCatalogs(text, (block, parsed) => {
         const skills = parsed
           .map((skill) => originalSkills?.get(skill.name) ?? skill);
         if (skills.length === 0) return block;
@@ -506,14 +510,18 @@ export function optimizePayload<T>(
         return text;
       });
     }
+    return visitCatalogs(text, renderStable);
+  };
+
+  function renderStable(block: string): string {
     const floorChars = catalogFloors[catalogIndex] ?? 0;
-    const result = renderStableSkillCatalog(text, {
+    const result = renderStableSkillCatalog(block, {
       never: config.excludeSkills,
       intentMaxChars: config.intentMaxChars,
       budgetChars: floorChars + remainingIntentBudget,
     });
-    if (result.skills.length === 0) return text;
-    if (result.text !== text) noteReplaced();
+    if (result.skills.length === 0) return block;
+    if (result.text !== block) noteReplaced();
 
     catalogIndex += 1;
     remainingIntentBudget = Math.max(
@@ -531,7 +539,7 @@ export function optimizePayload<T>(
       catalogSkills.push(skill);
     }
     return result.text;
-  };
+  }
 
   let next: PayloadLike = source;
 

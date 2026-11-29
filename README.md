@@ -15,6 +15,10 @@ Pi chooses what to use in the context of your task. The optimizer makes that cho
 - **Shorter results with a way back.** Large output can be reduced with a link to its complete local original. Later exact duplicates can reuse that original, while the first result stays intact.
 - **Progress you can see.** Search results have compact, expandable cards. Setup shows live progress, and status explains readiness, savings, provider usage, and the outcome of the last request.
 
+Working on a Pi extension? From a checkout, run `npm run measure -- capture.json` on a saved
+provider request to see which tools take up the most space and how much belongs to their
+descriptions and parameter schemas. [Measurements and examples](BENCHMARK.md)
+
 ## Install
 
 Requires **Pi 1.0.1+** and **Node.js 26.3+**.

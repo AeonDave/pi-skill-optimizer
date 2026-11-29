@@ -319,9 +319,16 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 	// or replace sections. Read them when requests are shaped, after all start handlers.
 	let systemPromptOptions: BeforeAgentStartEvent["systemPromptOptions"] | undefined;
 	let catalogBrowserCache: { registry: SkillRegistry; profile: SkillOptimizerProfile; exclusions: string; browser: ReturnType<typeof createSkillCatalogBrowser> } | undefined;
+	const clearSkillRegistry = (): void => {
+		registry = undefined;
+		registryReady = false;
+		registrySources = undefined;
+		catalogBrowserCache = undefined;
+	};
 	let toolCatalog: ToolDiscoveryCatalog | undefined;
 	let permittedToolNames: Set<string> | undefined;
 	let lastOptimizerActiveNames: Set<string> | undefined;
+	let externallyNarrowed = false;
 	const deactivatedToolNames = new Set<string>();
 	const retainedToolNames = new Set<string>();
 	let latestPrompt = "";
@@ -651,9 +658,10 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		return rtkPresence;
 	};
 
-	const setActiveToolsByOptimizer = (names: readonly string[]): void => {
+	const setActiveToolsByOptimizer = (names: readonly string[]): Set<string> => {
 		pi.setActiveTools([...names]);
-		lastOptimizerActiveNames = new Set(names.map((name) => name.toLowerCase()));
+		lastOptimizerActiveNames = new Set(pi.getActiveTools());
+		return lastOptimizerActiveNames;
 	};
 
 	const observeExternalToolSelection = (activeNames: ReadonlySet<string>): void => {
@@ -667,6 +675,7 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 			// An explicit host/persona removal is authoritative. Never widen its new allowlist
 			// from stale optimizer state or helper-tool defaults.
 			permittedToolNames = new Set(activeNames);
+			externallyNarrowed = true;
 			deactivatedToolNames.clear();
 			for (const name of retainedToolNames) {
 				if (!activeNames.has(name)) retainedToolNames.delete(name);
@@ -683,18 +692,18 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 	};
 
 	const canDiscoverSearchableTools = (): boolean =>
-		permittedToolNames?.has("optimizer_tool_search") ?? false;
+		!externallyNarrowed && (permittedToolNames?.has("optimizer_tool_search") ?? false);
 
 	const rebuildToolCatalog = (state: RuntimeSnapshot): ToolDiscoveryCatalog => {
 		const allTools = pi.getAllTools();
-		const activeNames = new Set(pi.getActiveTools().map((name) => name.toLowerCase()));
+		const activeNames = new Set(pi.getActiveTools());
 		observeExternalToolSelection(activeNames);
 		const alwaysToolPrefixes = state.config.alwaysTools
 			.map((pattern) => pattern.trim().toLowerCase())
 			.filter((pattern) => pattern.length > 0);
 		permittedToolNames ??= new Set(activeNames);
 		for (const tool of allTools) {
-			const name = tool.name.toLowerCase();
+			const name = tool.name;
 			if (isHostHiddenTool(tool)) {
 				permittedToolNames.delete(name);
 				retainedToolNames.delete(name);
@@ -708,12 +717,12 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 				permittedToolNames.add(name);
 			} else if (canDiscoverSearchableTools()
 				&& isHostSearchableTool(tool)
-				&& alwaysToolPrefixes.some((pattern) => name.startsWith(pattern))) {
+				&& alwaysToolPrefixes.some((pattern) => name.toLowerCase().startsWith(pattern))) {
 				permittedToolNames.add(name);
 			}
 		}
 		const discoverable = allTools.filter((tool) =>
-			!isHostHiddenTool(tool) && permittedToolNames?.has(tool.name.toLowerCase()),
+			!isHostHiddenTool(tool) && permittedToolNames?.has(tool.name),
 		);
 		toolCatalog = buildToolDiscoveryCatalog(discoverable, {
 			protect: [...PROTECTED_RUNTIME_TOOLS, ...state.config.alwaysTools],
@@ -725,7 +734,7 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		rebuildToolCatalog(state);
 		return buildToolDiscoveryCatalog(pi.getAllTools().filter((tool) =>
 			!isHostHiddenTool(tool)
-				&& (permittedToolNames?.has(tool.name.toLowerCase())
+				&& (permittedToolNames?.has(tool.name)
 					|| (canDiscoverSearchableTools() && isHostSearchableTool(tool))),
 		), {
 			protect: [...PROTECTED_RUNTIME_TOOLS, ...state.config.alwaysTools],
@@ -733,38 +742,37 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 	};
 
 	const activateAdditively = (names: readonly string[]): string[] => {
-		const requested = new Set(names.map((name) => name.toLowerCase()));
-		const current = new Set(pi.getActiveTools().map((name) => name.toLowerCase()));
-		const added: string[] = [];
+		const requested = new Set(names);
+		const current = new Set(pi.getActiveTools());
+		const candidates: string[] = [];
 		for (const tool of pi.getAllTools()) {
 			if (isHostHiddenTool(tool)) continue;
-			if (!permittedToolNames?.has(tool.name.toLowerCase())
+			if (!permittedToolNames?.has(tool.name)
 				&& !(canDiscoverSearchableTools() && isHostSearchableTool(tool))) continue;
-			if (!requested.has(tool.name.toLowerCase())) continue;
-			permittedToolNames?.add(tool.name.toLowerCase());
-			retainedToolNames.add(tool.name.toLowerCase());
-			if (current.has(tool.name.toLowerCase())) continue;
-			current.add(tool.name.toLowerCase());
-			deactivatedToolNames.delete(tool.name.toLowerCase());
-			added.push(tool.name);
+			if (requested.has(tool.name)) candidates.push(tool.name);
 		}
-		const ordered = pi.getAllTools()
-			.filter((tool) => !isHostHiddenTool(tool) && current.has(tool.name.toLowerCase()))
-			.map((tool) => tool.name);
-		setActiveToolsByOptimizer(ordered);
-		return added;
+		const applied = setActiveToolsByOptimizer([...new Set([...current, ...candidates])]);
+		const activated: string[] = [];
+		for (const name of candidates) {
+			if (!applied.has(name)) continue;
+			permittedToolNames?.add(name);
+			retainedToolNames.add(name);
+			deactivatedToolNames.delete(name);
+			if (!current.has(name)) activated.push(name);
+		}
+		return activated;
 	};
 
 	const restorePermittedTools = (): void => {
-		observeExternalToolSelection(new Set(pi.getActiveTools().map((name) => name.toLowerCase())));
+		observeExternalToolSelection(new Set(pi.getActiveTools()));
 		if (deactivatedToolNames.size === 0) {
 			toolCatalog = undefined;
 			return;
 		}
-		const active = new Set(pi.getActiveTools().map((name) => name.toLowerCase()));
+		const active = new Set(pi.getActiveTools());
 		for (const name of deactivatedToolNames) active.add(name);
 		const ordered = pi.getAllTools()
-			.filter((tool) => !isHostHiddenTool(tool) && active.has(tool.name.toLowerCase()))
+			.filter((tool) => !isHostHiddenTool(tool) && active.has(tool.name))
 			.map((tool) => tool.name);
 		setActiveToolsByOptimizer(ordered);
 		deactivatedToolNames.clear();
@@ -889,13 +897,13 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 			topK: state.config.toolPrefetchMax,
 			usedNames: retained,
 		});
-		const active = new Set(plan.activeNames.map((name) => name.toLowerCase()));
+		const active = new Set(plan.activeNames);
 		deactivatedToolNames.clear();
 		for (const name of permittedToolNames ?? []) {
 			if (!active.has(name)) deactivatedToolNames.add(name);
 		}
 		const ordered = pi.getAllTools().map((tool) => tool.name).filter((name) =>
-			permittedToolNames?.has(name.toLowerCase()) && active.has(name.toLowerCase()),
+			permittedToolNames?.has(name) && active.has(name),
 		);
 		setActiveToolsByOptimizer(ordered);
 	};
@@ -1196,14 +1204,12 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		snapshot = undefined;
 		cachedConfig = undefined;
 		retryAfter = 0;
-		registry = undefined;
-		registryReady = false;
-		registrySources = undefined;
+		clearSkillRegistry();
 		systemPromptOptions = undefined;
-		catalogBrowserCache = undefined;
 		toolCatalog = undefined;
 		permittedToolNames = undefined;
 		lastOptimizerActiveNames = undefined;
+		externallyNarrowed = false;
 		deactivatedToolNames.clear();
 		retainedToolNames.clear();
 		latestPrompt = "";
@@ -1219,7 +1225,7 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 				message?.role === "toolResult"
 				&& typeof message.toolName === "string"
 			) {
-				usedTools.add(message.toolName.toLowerCase());
+				usedTools.add(message.toolName);
 			}
 		}
 		seenEvidence.clear();
@@ -1259,6 +1265,7 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 	});
 
 	pi.on("before_agent_start", (event, ctx) => {
+		clearSkillRegistry(); // the preceding turn's skills cannot authorize this turn's resolver
 		systemPromptOptions = event.systemPromptOptions;
 		// Pi 1.2 also starts runs from custom messages, which have no human prompt.
 		// Keep their content out of routing and preserve the last real request for extraction.
@@ -1292,10 +1299,6 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		if (!isProviderEnabled(config, ctx.model?.provider)) return;
 		const state = ensureSnapshot(ctx);
 		try {
-			registry = undefined;
-			registryReady = false;
-			registrySources = undefined;
-			catalogBrowserCache = undefined;
 			const skills = skillInputs(systemPromptOptions.skills);
 			registry = makeSkillRegistry(skills);
 			registrySources = skills.map((skill) => ({ name: skill.name, description: skill.description, location: skill.filePath }));
@@ -1416,7 +1419,7 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 	});
 
 	pi.on("tool_result", async (event, ctx) => {
-		usedTools.add(event.toolName.toLowerCase());
+		usedTools.add(event.toolName);
 		if (event.parentToolCallId !== undefined || RESOLVER_RESULT_TOOLS.has(event.toolName)) return;
 		if (isDisabled(ctx.cwd) || event.isError) return;
 		const config = getRuntimeConfig(ctx);
@@ -1479,6 +1482,8 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 	pi.on("session_shutdown", (_event, ctx) => {
 		outputWorkController.abort();
 		clearInitWork();
+		clearSkillRegistry();
+		systemPromptOptions = undefined;
 		maybeFlush(ctx, true);
 		cleanupTemporaryOutputs({ ttlMs: getOutputConfig(getRuntimeConfig(ctx)).archiveTtlMs });
 		restorePermittedTools();

@@ -2,6 +2,17 @@
 
 All notable changes are documented here.
 
+## Unreleased
+
+- Verify tool activation against the names Pi actually enables. Preserve case-sensitive tool
+  identities and respect explicit removals when searching for more tools.
+- Refresh the skill registry across changes in provider scope and session state.
+- Preserve an output's expiry when cleanup encounters a locked file. Record the expiry before a
+  new payload becomes recoverable. Unknown handles no longer create an archive directory, and
+  profile conflict detection now compares file bytes.
+- Measure serialized tool definitions in a captured provider request, including the space used by
+  descriptions and parameter schemas. Development and integration testing now target Pi 1.7.0.
+
 ## 3.2.1 - 2026-11-18
 
 ### Fixed

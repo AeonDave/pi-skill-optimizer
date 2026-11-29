@@ -3,10 +3,48 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { fauxAssistantMessage, fauxProvider, getSystemMessageText } from "@earendil-works/pi-ai";
+import { contentText, fauxAssistantMessage, fauxProvider, fauxToolCall, getSystemMessageText } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { createAgentSession, DefaultResourceLoader, formatSkillsForPrompt, ModelRuntime, SessionManager, SettingsManager, type ExtensionFactory, type Skill } from "@earendil-works/pi-coding-agent";
 import optimizer from "../src/index.ts";
 import { hashSkill } from "../src/profile.ts";
+
+test("native Pi grants can keep a deferred MCP tool callable without permitting its declaration", async () => {
+	const root = await mkdtemp(join(tmpdir(), "sko-mcp-declaration-"));
+	const previous = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = root;
+	try {
+		const name = "mcp__tickets__lookup";
+		const fixture: ExtensionFactory = pi => {
+			pi.registerTool({ name, label: "Ticket lookup", description: "Lookup tickets", parameters: Type.Object({}), exposure: "deferred",
+				async execute() { return { content: [{ type: "text", text: "ticket" }], details: {} }; } });
+		};
+		const settings = SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false } });
+		const loader = new DefaultResourceLoader({ cwd: root, agentDir: root, settingsManager: settings,
+			noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true, extensionFactories: [optimizer, fixture] });
+		await loader.reload();
+		const modelRuntime = await ModelRuntime.create({ authPath: join(root, "auth.json"), modelsPath: null, modelsStorePath: join(root, "models.json"), refreshOnCreate: false, allowModelNetwork: false });
+		const faux = fauxProvider({ provider: "tool-grant-offline", models: [{ id: "local" }] });
+		modelRuntime.registerNativeProvider(faux.provider);
+		await modelRuntime.setRuntimeApiKey("tool-grant-offline", "offline");
+		let page = "";
+		faux.setResponses([fauxAssistantMessage(fauxToolCall("optimizer_tool_search", { query: name }), { stopReason: "toolUse" }),
+			context => { const result = context.messages.findLast(msg => msg.role === "toolResult"); if (result?.role === "toolResult") page = contentText(result.content); return fauxAssistantMessage("done"); }]);
+		const { session } = await createAgentSession({ cwd: root, agentDir: root, model: faux.models[0], modelRuntime, settingsManager: settings,
+			resourceLoader: loader, sessionManager: SessionManager.inMemory(root), tools: ["optimizer_tool_search"] });
+		try {
+			await session.prompt("Find the tickets tool");
+			assert.ok(session.getCallableToolNames().includes(name));
+			assert.ok(!session.getActiveToolNames().includes(name));
+			const searched = JSON.parse(page);
+			assert.ok(searched.results.some((r: { name: string }) => r.name === name));
+			assert.deepEqual(searched.activated, []);
+		} finally { await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); session.dispose(); }
+	} finally {
+		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous;
+		await rm(root, { recursive: true, force: true });
+	}
+});
 
 for (const installerFirst of [false, true]) for (const resolverAllowed of [false, true]) for (const replaceSections of [false, true]) {
 	test(`custom worker skill instructions stay opaque; installer ${installerFirst ? "before" : "after"} optimizer, resolver ${resolverAllowed ? "allowed" : "denied"}, sections ${replaceSections ? "replaced" : "mutated"}`, async () => {

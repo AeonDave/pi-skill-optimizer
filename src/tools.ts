@@ -286,7 +286,7 @@ function hashUpdate(hash: number, text: string): number {
 function catalogFingerprint(entries: readonly ToolDiscoveryEntry[]): string {
 	let hash = 0x811c9dc5;
 	for (const entry of entries) {
-		hash = hashUpdate(hash, `\0${entry.canonicalName}\0${entry.alwaysActive ? "1" : "0"}`);
+		hash = hashUpdate(hash, `\0${entry.name}\0${entry.alwaysActive ? "1" : "0"}`);
 		for (const field of FIELD_ORDER) {
 			const terms = [...entry.fields[field].frequencies.entries()].sort(([a], [b]) => a.localeCompare(b));
 			for (const [term, count] of terms) hash = hashUpdate(hash, `\0${field}:${term}:${count}`);
@@ -312,8 +312,8 @@ export function buildToolDiscoveryCatalog(
 			return;
 		}
 		const canonical = canonicalName(definition.name);
-		if (seenNames.has(canonical)) return;
-		seenNames.add(canonical);
+		if (seenNames.has(definition.name)) return;
+		seenNames.add(definition.name);
 		const schema = schemaFields(definition);
 		const alwaysActive = CORE_TOOLS.has(canonical) || matchesAny(canonical, protect);
 		entries.push(Object.freeze({
@@ -462,9 +462,9 @@ export function searchToolDiscoveryCatalog(
 ): ToolSearchPage {
 	const candidates = catalog.entries.filter((entry) => !entry.alwaysActive);
 	const ranking = rankEntries(candidates, query);
-	const rankedNames = new Set(ranking.ranked.map((item) => item.entry.canonicalName));
+	const rankedNames = new Set(ranking.ranked.map((item) => item.entry.name));
 	const fallback: RankedEntry[] = ranking.confidence === "high" ? [] : candidates
-		.filter((entry) => !rankedNames.has(entry.canonicalName))
+		.filter((entry) => !rankedNames.has(entry.name))
 		.map((entry) => ({ entry, score: 0, matchedTerms: [], matchedFields: [], exactName: false }));
 	const available = [...ranking.ranked, ...fallback];
 	const pageSize = boundedInteger(options.pageSize, DEFAULT_PAGE_SIZE, 1, 50);
@@ -485,10 +485,6 @@ export function searchToolDiscoveryCatalog(
 		confidence: ranking.confidence,
 		failOpen: ranking.confidence !== "high",
 	});
-}
-
-function canonicalSet(names: ReadonlySet<string> | undefined): Set<string> {
-	return new Set([...(names ?? [])].map(canonicalName).filter(Boolean));
 }
 
 function allNamedTools(catalog: ToolDiscoveryCatalog): string[] {
@@ -521,10 +517,10 @@ export function planToolActivation(
 	query: string,
 	options: ToolActivationOptions,
 ): ToolActivationPlan {
-	const usedNames = canonicalSet(options.usedNames);
-	const alwaysActiveEntries = catalog.entries.filter((entry) => entry.alwaysActive || usedNames.has(entry.canonicalName));
+	const usedNames = options.usedNames;
+	const alwaysActiveEntries = catalog.entries.filter((entry) => entry.alwaysActive || usedNames?.has(entry.name));
 	const alwaysActiveNames = alwaysActiveEntries.map((entry) => entry.name);
-	const candidates = catalog.entries.filter((entry) => !entry.alwaysActive && !usedNames.has(entry.canonicalName));
+	const candidates = catalog.entries.filter((entry) => !entry.alwaysActive && !usedNames?.has(entry.name));
 	if (candidates.length === 0) {
 		return Object.freeze({
 			activeNames: Object.freeze(alwaysActiveNames.slice()),
@@ -553,9 +549,9 @@ export function planToolActivation(
 		if (!safelySeparated) return failedOpenPlan(catalog, alwaysActiveNames, ranking.confidence, "ambiguous-cutoff");
 	}
 
-	const selectedCanonical = new Set(selected.map((item) => item.entry.canonicalName));
+	const selectedNames = new Set(selected.map((item) => item.entry.name));
 	const activeNames = catalog.entries
-		.filter((entry) => entry.alwaysActive || usedNames.has(entry.canonicalName) || selectedCanonical.has(entry.canonicalName))
+		.filter((entry) => entry.alwaysActive || usedNames?.has(entry.name) || selectedNames.has(entry.name))
 		.map((entry) => entry.name);
 	return Object.freeze({
 		activeNames: Object.freeze(activeNames),

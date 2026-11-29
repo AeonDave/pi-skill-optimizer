@@ -82,10 +82,19 @@ test("real Pi loader/runner handles offline status, audit, search and verbatim s
 			+ "Consult the appropriate architecture and behavioral skills when needed.\n";
 		writeFileSync(filePath, instructions, "utf8");
 		writeFileSync(join(baseDir, "reference.txt"), "Resource marker\nsecond line", "utf8");
+		const longGuidance = "Use when reviewing repository module boundaries. Read relevant source and verify concrete behavior. ".repeat(28);
+		const otherDir = join(root, "skills", "nuclei");
+		const otherPath = join(otherDir, "SKILL.md");
+		mkdirSync(otherDir, { recursive: true });
+		writeFileSync(otherPath, "# Independent fixture skill\n", "utf8");
 		const skills: Skill[] = [{
-			name: "repo-guidance", description: "Use when reviewing repository module boundaries.",
+			name: "repo-guidance", description: longGuidance.trim(),
 			filePath, baseDir, disableModelInvocation: false,
 			sourceInfo: { path: filePath, source: "cli", scope: "temporary", origin: "top-level" },
+		}, {
+			name: "nuclei", description: "Inspect a scan report. ".repeat(24).trim(),
+			filePath: otherPath, baseDir: otherDir, disableModelInvocation: false,
+			sourceInfo: { path: otherPath, source: "cli", scope: "temporary", origin: "top-level" },
 		}];
 		const loaded = await discoverAndLoadExtensions([extensionPath], root, join(root, "agent"));
 		assert.deepEqual(loaded.errors, [], "extension must load with Pi's real jiti loader");
@@ -126,11 +135,7 @@ test("real Pi loader/runner handles offline status, audit, search and verbatim s
 		await runner.emit({ type: "agent_start" });
 		assert.deepEqual(errors, []);
 
-		const longGuidance = "Use when reviewing repository module boundaries. Read relevant source and verify concrete behavior. ".repeat(28);
-		const systemCatalog = `<available_skills>
-			<skill><name>repo-guidance</name><description>${longGuidance}</description><location>${filePath}</location></skill>
-			<skill><name>nuclei</name><description>${"Run nuclei templates for vulnerability scanning. ".repeat(24)}</description><location>${filePath}</location></skill>
-		</available_skills>`;
+		const systemCatalog = formatSkillsForPrompt(skills, "read");
 		const rawMessages = [
 			{
 				role: "system", content: "base instructions",
@@ -219,7 +224,7 @@ test("real Pi loader/runner handles offline status, audit, search and verbatim s
 		await command.handler("", runner.createCommandContext());
 		await command.handler("audit", runner.createCommandContext());
 		assert.ok(notices.some((text) => text.includes("skills mode:")));
-		assert.ok(notices.some((text) => text.includes("across 1 skills")));
+		assert.ok(notices.some((text) => text.includes("across 2 skills")));
 
 		const tools = wrapRegisteredTools(registered, runner);
 		const search = tools.find((tool) => tool.name === "skill_search");

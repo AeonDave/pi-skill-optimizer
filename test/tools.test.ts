@@ -233,6 +233,16 @@ test("search pagination is deterministic and cursors are catalog/query bound", (
 	);
 });
 
+test("tools that differ only in case have independent catalog identities", () => {
+	const upper = { name: "Ticket", description: "Read support tickets" };
+	const lower = { name: "ticket", description: "Archive resolved records" };
+	const catalog = buildToolDiscoveryCatalog([upper, lower]);
+	assert.deepEqual(catalog.candidateNames, ["Ticket", "ticket"]);
+	assert.deepEqual(planToolActivation(catalog, "archive resolved", { topK: 1 }).activeNames, ["ticket"]);
+	assert.deepEqual(planToolActivation(catalog, "", { topK: 1, usedNames: new Set(["Ticket"]) }).alwaysActiveNames, ["Ticket"]);
+	assert.notEqual(buildToolDiscoveryCatalog([upper]).fingerprint, buildToolDiscoveryCatalog([{ ...upper, name: "ticket" }]).fingerprint);
+});
+
 test("search result descriptions are compact and configurable", () => {
 	const catalog = buildToolDiscoveryCatalog([{ name: "long_tool", description: `needle ${"x".repeat(600)}` }]);
 	const page = searchToolDiscoveryCatalog(catalog, "needle", { descriptionChars: 40 });
@@ -244,7 +254,7 @@ test("activation keeps core, protected, and used tools in stable registration or
 	const catalog = buildToolDiscoveryCatalog(TOOLS, { protect: ["htb_app_whoami"] });
 	const plan = planToolActivation(catalog, "tavily web current news", {
 		topK: 1,
-		usedNames: new Set(["MCPWN_RUN"]),
+		usedNames: new Set(["mcpwn_run"]),
 	});
 	assert.equal(plan.reason, "confident-match");
 	assert.equal(plan.failOpen, false);

@@ -484,7 +484,36 @@ These commands may send sanitized material to a real provider and incur cost. Th
 npm run measure <capture.json>
 ```
 
-Measure exact serialized characters and UTF-8 bytes. Token conversions are estimates unless they come from provider usage.
+The command reports compact JSON UTF-8 bytes for the captured request and replays the runtime
+catalog transform with its default configuration, first without prefetch and then with prefetch.
+A capture does not supply the live session's permissions or profile. Token counts in this report
+are estimates.
+
+For a top-level `tools` array the report also ranks the ten largest declarations. It counts the
+whole array, each complete declaration, and the encoded values of its description and parameter
+schema. A Chat Completions function includes its outer `function` wrapper. Gemini function groups
+contribute their wrapper to the array's framing bytes. Provider-specific entries stay in the total.
+
+#### Pi 1.7.0 description experiment
+
+A Windows Pi SDK session loaded the Persona development checkout and sent real OpenAI Chat
+Completions JSON to a loopback fixture. Its initial loadout exposed 19 tools. A comparison hook
+kept only the first sentence of each tool description in Pi's system tool declarations.
+
+| Initial request | Original bytes | First-sentence bytes |
+| --- | ---: | ---: |
+| Read a local TypeScript fixture | 45,790 | 32,389 |
+| Outline the same fixture | 45,798 | 32,397 |
+| Tool declarations in either request | 40,045 | 26,644 |
+
+Excluding those description fields, the two read requests were identical, including the argument
+schemas. The fixture selected `read` and `code_outline` respectively with the same `path` argument.
+Both first calls executed successfully in each arm. This verifies dispatch for supplied calls.
+Whether a model would choose the right tool and arguments from the shorter descriptions remains
+unmeasured. The change also removed Pi's read pagination guidance and Persona's instructions for
+choosing single-worker or parallel delegation. All 19 original descriptions already had clean
+edges, and none contained a whole parameter description verbatim. The runtime retains the
+registered descriptions.
 
 ## Publication checklist
 

@@ -133,6 +133,12 @@ These legacy activation hints do not auto-select skills in semantic catalog mode
 
 AUTO keeps protected and predicted tools active and leaves the rest behind `optimizer_tool_search`. Search is bounded and paginated. A returned result is activated through Pi's runtime API without replacing already active tools. Core, configured, and previously used tools remain callable, so an in-progress tool loop cannot be stranded. Pi's built-in `tool_search` remains active when the host enables it. Weak or absent routing signal fails open to every permitted tool; safety wins, but that request may retain the full schema cost.
 
+Tool owners supply the routing descriptions and parameter contracts. The offline measurement
+command attributes bytes to those declarations in captured provider requests. A trial on 19
+Pi and Persona tools cut 13,401 bytes by shortening descriptions and also removed guidance about
+argument selection and pagination. The trial measured dispatch with supplied calls. Model
+selection quality would require a separate evaluation. [Experiment](../BENCHMARK.md#pi-170-description-experiment)
+
 Schema routing inspects at most 96 object nodes, four nesting levels, 256 collection
 entries shared by arrays and properties, and 2,048 characters of evidence per tool.
 Scalar text is clipped before normalization; empty or invalid array entries still

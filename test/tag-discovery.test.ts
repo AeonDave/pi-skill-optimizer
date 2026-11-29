@@ -93,6 +93,24 @@ test("a same-name foreign source is not silently redirected to registered instru
   assert.equal(optimizePayload(payload, { ...DEFAULT_CONFIG, profile, skillSources: foreignLocation }).next, payload);
 });
 
+test("the stable index and prefetch leave foreign catalogs opaque beside a registered catalog", () => {
+  const foreign = `<available_skills><skill><name>foreign-example</name><description>${"Analyze customer tickets. ".repeat(50)}</description><location>/worker/SKILL.md</location></skill></available_skills>`;
+  const collision = foreign.replace("foreign-example", skills[0]!.name);
+  const sources = skills.map((skill) => ({ ...skill, location: `/private/${skill.name}/SKILL.md` }));
+  for (const [block, reason] of [[foreign, "extension-catalog-unregistered"], [collision, "registry-mismatch"]] as const) {
+    const config = { ...DEFAULT_CONFIG, skillSources: sources };
+    const standalone = { system: block, messages: [{ role: "user", content: "Analyze customer tickets" }] };
+    const opaque = optimizePayload(standalone, config);
+    assert.equal(opaque.next, standalone);
+    assert.deepEqual(opaque.catalogOutcome, { mode: "native", reason });
+    const mixed = optimizePayload({ ...standalone, system: `${block}\n${system}` }, config);
+    assert.ok(mixed.next.system.startsWith(block));
+    assert.match(mixed.next.system, /skill-optimizer:auto:v2/);
+    assert.deepEqual(mixed.catalogNames, skills.map(({ name }) => name));
+    assert.ok(!mixed.selected.includes("foreign-example"));
+  }
+});
+
 test("catalog render errors fail open to the native block instead of breaking the request", () => {
   const payload = { system };
   const prepared = { total: skills.length, skills: skills.map(({ name }) => ({ name })) };

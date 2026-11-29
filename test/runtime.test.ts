@@ -26,6 +26,7 @@ interface RuntimeOptions {
 	config?: Record<string, unknown>;
 	initialTools?: Array<{ name: string; description: string; exposure?: "direct" | "codemode" | "deferred" | "hidden" }>;
 	initialActive?: string[];
+	hostRefuses?: string;
 	skills?: Skill[];
 	hasUI?: boolean;
 }
@@ -86,7 +87,7 @@ function createRuntime(options: RuntimeOptions = {}) {
 		getActiveTools() { return [...activeTools]; },
 		setActiveTools(names: string[]) {
 			activeTools.clear();
-			for (const name of names) activeTools.add(name);
+			for (const name of names) if (name !== options.hostRefuses) activeTools.add(name);
 		},
 	};
 	skillOptimizer(api as unknown as ExtensionAPI);
@@ -256,6 +257,48 @@ test("initial persona tool restrictions are not widened by optimizer helpers or 
 	} finally {
 		runtime.dispose();
 	}
+});
+
+test("search and alwaysTools cannot declare a deferred tool again after an external narrowing that keeps the resolver", async () => {
+	const runtime = createRuntime({
+		config: { alwaysTools: ["ticket_lookup"] },
+		initialTools: [{ name: "ticket_lookup", description: "Issue ticket lookup", exposure: "deferred" }],
+	});
+	try {
+		await beforePrompt(runtime, "");
+		assert.ok(runtime.activeTools.delete("ticket_lookup"));
+		await beforePrompt(runtime, "Issue ticket lookup");
+		assert.ok(!runtime.activeTools.has("ticket_lookup"));
+		await executeTool(runtime, "optimizer_tool_search", { query: "ticket_lookup" });
+		assert.ok(!runtime.activeTools.has("ticket_lookup"));
+		runtime.activeTools.add("ticket_lookup");
+		await beforePrompt(runtime, "");
+		assert.ok(runtime.activeTools.has("ticket_lookup"), "Pi can grant an individual tool again");
+		runtime.activeTools.delete("ticket_lookup");
+		await beforePrompt(runtime, "");
+		assert.ok(!runtime.activeTools.has("ticket_lookup"));
+		await runtime.fire("session_start", {});
+		await beforePrompt(runtime, "");
+		assert.ok(runtime.activeTools.has("ticket_lookup"), "a new session establishes its own host selection");
+	} finally { runtime.dispose(); }
+});
+
+test("planning and search respect case-sensitive tool grants and report only host-accepted names", async () => {
+	const runtime = createRuntime({
+		hostRefuses: "deferred_lookup",
+		initialTools: [
+			{ name: "Ticket", description: "Lookup tickets" }, { name: "ticket", description: "Delete tickets" },
+			{ name: "deferred_lookup", description: "Lookup rockets", exposure: "deferred" },
+		],
+		initialActive: ["Ticket"],
+	});
+	try {
+		await beforePrompt(runtime, "Lookup tickets");
+		assert.ok(!runtime.activeTools.has("ticket"));
+		const response = await executeTool(runtime, "optimizer_tool_search", { query: "deferred_lookup" });
+		assert.deepEqual((response as { details: { activated: string[] } }).details.activated, []);
+		assert.ok(!runtime.activeTools.has("ticket"));
+	} finally { runtime.dispose(); }
 });
 
 test("external persona narrowing after optimizer planning resets its permission baseline", async () => {
@@ -665,6 +708,20 @@ test("tool configuration refreshes per human turn and disable restores only the 
 	} finally {
 		runtime.dispose();
 	}
+});
+
+test("a disabled run cannot retrieve skills left in the previous run's registry", async () => {
+	const runtime = createRuntime();
+	try {
+		const filePath = join(runtime.cwd, "SKILL.md");
+		writeFileSync(filePath, "Original role instructions.");
+		const skill = { name: "previous-role", description: "Earlier guidance", baseDir: runtime.cwd, filePath };
+		await runtime.fire("before_agent_start", { prompt: "first", systemPromptOptions: { sections: {}, skills: [skill] } });
+		await executeTool(runtime, "skill_search", { action: "load", name: skill.name });
+		process.env.PI_SKILL_OPTIMIZER_DISABLE = "true";
+		await runtime.fire("before_agent_start", { prompt: "new role", systemPromptOptions: { sections: {}, skills: [] } });
+		await assert.rejects(executeTool(runtime, "skill_search", { action: "load", name: skill.name }), /not initialized|Unknown skill/);
+	} finally { runtime.dispose(); }
 });
 
 test("skill search hides configured exclusions while exact explicit loading still works", async () => {

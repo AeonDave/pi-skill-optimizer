@@ -76,14 +76,14 @@ export function fileExists(path: string): boolean {
 	return existsSync(path);
 }
 
-function revision(text: string): string {
-	return createHash("sha256").update(text).digest("hex");
+function revision(content: string | Buffer): string {
+	return createHash("sha256").update(content).digest("hex");
 }
 
 function readText(path: string): { text: string; revision: string } | undefined {
 	try {
-		const text = readFileSync(path, "utf8");
-		return { text, revision: revision(text) };
+		const bytes = readFileSync(path);
+		return { text: bytes.toString("utf8"), revision: revision(bytes) };
 	} catch (err) {
 		if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
 		throw err;
@@ -458,22 +458,21 @@ export function saveTemporaryOutput(text: string, options: TemporaryOutputArchiv
 	try {
 		mkdirSync(directory, { recursive: true, mode: 0o700 });
 		return withFileLocks([metadataPath], () => {
-			let info: ReturnType<typeof lstatSync>;
-			let existing = true;
+			let existingMtimeMs: number | undefined;
 			try {
-				info = lstatSync(path);
+				const info = lstatSync(path);
 				if (!info.isFile() || info.isSymbolicLink() || outputDigest(readFileSync(path)) !== digest) return undefined;
+				existingMtimeMs = info.mtimeMs;
 			} catch (error) {
 				if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
-				existing = false;
-				if (!writeOutputArchive(path, directory, text, digest, now)) return undefined;
-				info = lstatSync(path);
 			}
 
-			const previous = readArchiveExpiry(metadataPath, existing ? info.mtimeMs : undefined);
+			const previous = readArchiveExpiry(metadataPath, existingMtimeMs);
 			if (!previous.valid) return undefined;
 			const expiresAt = Math.max(previous.expiresAt, now + archiveTtl(options));
+			// A payload published without its lease would be recoverable with the legacy TTL.
 			writeJsonAtomic(metadataPath, { version: OUTPUT_ARCHIVE_METADATA_VERSION, expiresAt });
+			if (existingMtimeMs === undefined && !writeOutputArchive(path, directory, text, digest, now)) return undefined;
 			return id;
 		});
 	} catch {
@@ -488,6 +487,7 @@ export function resolveTemporaryOutput(id: string, options: TemporaryOutputArchi
 	const directory = archiveDirectory(options);
 	const path = outputArchivePath(directory, digest);
 	const metadataPath = outputArchiveMetadataPath(directory, digest);
+	if (!existsSync(path)) return undefined; // A lookup must not create the archive directory through the lock.
 	try {
 		return withFileLocks([metadataPath], () => {
 			const info = lstatSync(path);
@@ -495,7 +495,8 @@ export function resolveTemporaryOutput(id: string, options: TemporaryOutputArchi
 			const expiry = readArchiveExpiry(metadataPath, info.mtimeMs);
 			if (!expiry.valid) return undefined;
 			if (archiveNow(options) > expiry.expiresAt) {
-				try { unlinkSync(path); } catch { /* best effort */ }
+				// Keep the expiry in force when a locked payload cannot be removed yet.
+				unlinkSync(path);
 				try { unlinkSync(metadataPath); } catch { /* best effort */ }
 				return undefined;
 			}

@@ -5,7 +5,7 @@
 ## Installation and updates
 
 Requires Pi 1.0.1 or newer and Node.js 26.3 or newer. Development packages and host
-integration tests target Pi 1.5.2; packaged release checks also cover the supported
+integration tests target Pi 1.7.0; packaged release checks also cover the supported
 Pi 1.0.1 floor.
 
 ```bash
@@ -52,9 +52,14 @@ Exact skill loading accepts only registered names. Resource and location resolut
 
 `excludeSkills` removes names from discovery and search, not from explicit exact loading. It is a routing preference, not an access-control boundary. The three resolver tools return their content without another output-reduction pass, so full skill instructions and recovered originals remain readable.
 
-### Tool search and Pi 1.0.0
+### Tool search and host grants
 
 The extension registers `optimizer_tool_search`, leaving Pi's built-in `tool_search` available under its own name. The optimizer indexes eligible registered tools, including ones it deferred from Pi's active set and Pi-registered `deferred` or `codemode` tools. Matching inactive results activate additively; unrelated fallback results remain inactive. An already active built-in `tool_search` stays active during optimizer replanning. Pi's built-in MCP extension can activate its own `tool_search` when a deferred server connects.
+
+When Pi or a persona removes active tools during a session, the remaining exact tool names become the optimizer's grant list. Search and `alwaysTools` respect that selection. Pi can grant individual tools again during the session. A new session starts from its own host selection. Search reports a tool as activated only when Pi confirms it is active.
+
+Pi's built-in search can expose registered deferred tools independently. Use host tool exclusions
+or the persona's execution policy to deny a capability.
 
 If an older optimizer release led you to add `-builtin:tool-search` in `~/.pi/agent/settings.json` or `.pi/settings.json`, remove that entry after updating if you want Pi's built-in search available again. The built-in is inactive by default unless enabled in Pi's `defaultTools` or activated by Pi for deferred MCP tools; the optimizer's search stays available independently. Existing explicit calls to the optimizer's old `tool_search` name must use `optimizer_tool_search` after this update.
 
