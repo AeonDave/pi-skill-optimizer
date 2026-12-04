@@ -6,7 +6,7 @@ Pi extension that reduces repeated request tokens through one AUTO discovery con
 
 Runtime floor: Pi 1.0.1 and Node.js 26.3. Use current Pi APIs; do not add shims for older runtimes. Reading existing user profiles is a data-preservation requirement, not a promise of support for old Pi versions.
 
-Development host packages and integration tests currently target Pi 1.7.0; keep all three Pi development packages aligned. Wildcard peers remain host-provided.
+Development host packages and integration tests currently target Pi 1.8.0; keep all three Pi development packages aligned. Wildcard peers remain host-provided.
 
 ## Package distribution
 

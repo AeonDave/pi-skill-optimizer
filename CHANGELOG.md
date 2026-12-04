@@ -2,6 +2,11 @@
 
 All notable changes are documented here.
 
+## 3.2.3 - 2026-12-04
+
+- Qualify Pi 1.8.0 as the development and integration host. Its updated Windows
+  process launcher and glob matcher clear the advisories reported for Pi 1.7.0.
+
 ## 3.2.2 - 2026-11-30
 
 - Verify tool activation against the names Pi actually enables. Preserve case-sensitive tool
