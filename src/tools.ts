@@ -6,7 +6,7 @@
  * open to the complete named catalog.
  */
 
-import { tokenize } from "./skills.ts";
+import { tokenize, tokenizeSearchQuery } from "./skills.ts";
 
 export interface Tool {
 	name: string;
@@ -182,18 +182,6 @@ export function getToolDefinition(value: unknown): Tool | undefined {
 	return undefined;
 }
 
-/** Immutably replace a top-level or nested OpenAI Chat tool description. */
-export function replaceToolDescription(value: unknown, description: string): unknown {
-	if (!value || typeof value !== "object") return value;
-	const record = value as Record<string, unknown>;
-	if (typeof record.name === "string") return { ...record, description };
-	const fn = record.function;
-	if (fn && typeof fn === "object" && typeof (fn as { name?: unknown }).name === "string") {
-		return { ...record, function: { ...(fn as Record<string, unknown>), description } };
-	}
-	return value;
-}
-
 function appendBounded(chunks: string[], value: unknown, state: { chars: number }): void {
 	if ((typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean") || state.chars >= MAX_SCHEMA_SEARCH_CHARS) return;
 	// Bound the input before regex normalization too: clipping the final result
@@ -343,7 +331,7 @@ export function buildToolDiscoveryCatalog(
 }
 
 function uniqueTerms(query: string): string[] {
-	return [...new Set(tokenize(query))];
+	return [...new Set(tokenizeSearchQuery(query))];
 }
 
 function rankEntries(entries: readonly ToolDiscoveryEntry[], query: string): Ranking {

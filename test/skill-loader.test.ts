@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -126,4 +127,38 @@ test("registry enforces a byte cap before reading", (t) => {
 		baseDir: root,
 	}], { maxResourceBytes: 4 });
 	assert.throws(() => registry.loadExact("large"), /exceeds 4 bytes/);
+});
+
+test("the byte cap holds when a resource grows after its size check", (t) => {
+	const root = mkdtempSync(join(tmpdir(), "pi-skill-growth-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const file = join(root, "SKILL.md");
+	writeFileSync(file, "雪!", "utf8");
+	const registry = createSkillRegistry([{
+		name: "growing", description: "A skill that grows during loading.", filePath: file, baseDir: root,
+	}], { maxResourceBytes: 4 });
+	assert.equal(registry.loadExact("growing").content, "雪!");
+
+	const append = () => appendFileSync(file, "!", "utf8");
+	const originalStat = fs.statSync;
+	let statCalls = 0;
+	const statMock = t.mock.method(fs, "statSync", (path: string) => {
+		const snapshot = originalStat(path);
+		if (++statCalls === 2) append();
+		return snapshot;
+	});
+	const originalFstat = fs.fstatSync;
+	const fstatMock = t.mock.method(fs, "fstatSync", (fd: number) => {
+		const snapshot = originalFstat(fd);
+		append();
+		return snapshot;
+	});
+	syncBuiltinESMExports();
+	try {
+		assert.throws(() => registry.loadExact("growing"), /exceeds 4 bytes/);
+	} finally {
+		fstatMock.mock.restore();
+		statMock.mock.restore();
+		syncBuiltinESMExports();
+	}
 });

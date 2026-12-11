@@ -5,8 +5,10 @@
  * BM25F scorer, so this is an ablation, not an independent retrieval implementation.
  */
 import assert from "node:assert/strict";
+import { performance } from "node:perf_hooks";
+import { catalogSourceHash } from "../src/catalog.ts";
 import { planSkillPrefetch, type RankedSkill, type Skill } from "../src/skills.ts";
-import { normalizeProfile } from "../src/profile.ts";
+import { normalizeProfile, type SkillOptimizerProfile } from "../src/profile.ts";
 
 const catalog: Skill[] = [
 	["git", "Version control commits branches merges and repository history."],
@@ -49,8 +51,9 @@ const cases: Case[] = [
 const negatives = ["", "the and of", "zqxvplm", "quokka marmalade"];
 const variants = ["BM25F only", "AUTO without fuzzy", "AUTO"] as const;
 
-function rank(query: string, variant: typeof variants[number]): RankedSkill[] {
-	const plan = planSkillPrefetch(catalog, query, {
+function rank(query: string, variant: typeof variants[number], skills = catalog, profile?: SkillOptimizerProfile): RankedSkill[] {
+	const plan = planSkillPrefetch(skills, query, {
+		profile,
 		fuzzyCandidateLimit: variant === "AUTO" ? 8 : 0,
 		minTopK: 3, targetTopK: 5, maxTopK: 8,
 	});
@@ -82,6 +85,32 @@ for (const variant of variants) {
 const misleading = rank("digital photography", "AUTO").find((entry) => entry.skill.name === "git");
 assert.equal(misleading?.exactScore ?? 0, 0, "git must not be an exact name match inside digital");
 console.log("Interpretation: component diagnostics only; not a claim of best algorithm or real-user/model recall.");
+
+const largeCatalog = [...catalog, ...Array.from({ length: 10_000 - catalog.length }, (_, index): Skill => ({
+	name: `reference-${String(index).padStart(5, "0")}`,
+	description: `Record review guidance for component ${index}: ${catalog[index % catalog.length]!.description}`,
+	location: "",
+}))];
+const largeProfile = normalizeProfile({ catalog: { version: 1, cards: Object.fromEntries(largeCatalog.map(({ name, description }) => [
+	name, { summary: description, tags: ["other"], sourceHash: catalogSourceHash(name, description) },
+])) } });
+
+// Reuse the published queries with near-duplicate descriptions as distractors.
+// Measure warm calls after one pass over the same corpus.
+const diagnosticQueries = [...cases, ...negatives.map((query): Case => ({ query, relevant: [] }))];
+const largeRanks = diagnosticQueries.map(({ query }) => rank(query, "AUTO", largeCatalog, largeProfile));
+assert.deepEqual(largeRanks, diagnosticQueries.map(({ query }) => rank(query, "AUTO", largeCatalog, largeProfile)));
+const firstRanks = largeRanks.slice(0, cases.length).map((ranked, index) =>
+	ranked.findIndex(({ skill }) => cases[index]!.relevant.includes(skill.name)) + 1);
+console.log(`Large-catalog stress | ${largeCatalog.length} skills | Top-1 ${firstRanks.filter((rank) => rank === 1).length}/${cases.length} | Top-5 ${firstRanks.filter((rank) => rank >= 1 && rank <= 5).length}/${cases.length} | MRR ${(firstRanks.reduce((sum, rank) => sum + (rank > 0 ? 1 / rank : 0), 0) / cases.length).toFixed(3)} | No-signal promotions ${largeRanks.slice(cases.length).filter((ranked) => ranked.length > 0).length}/${negatives.length}`);
+for (const [label, queries] of [["positive", cases], ["no-signal", diagnosticQueries.slice(cases.length)]] as const) {
+	const samples = Array.from({ length: 3 }, () => queries.map(({ query }) => {
+		const start = performance.now();
+		rank(query, "AUTO", largeCatalog, largeProfile);
+		return performance.now() - start;
+	})).flat().sort((a, b) => a - b);
+	console.log(`Large-catalog warm ${label} | p50 ${samples[Math.ceil(samples.length * 0.5) - 1]!.toFixed(2)} ms | p95 ${samples[Math.ceil(samples.length * 0.95) - 1]!.toFixed(2)} ms | n=${samples.length}`);
+}
 
 // Independent exact-channel boundary fixture: a broad alias must not outrank
 // stronger BM25F evidence, while domain-specific lexical retrieval still works.

@@ -1,17 +1,170 @@
 # AUTO benchmark
 
-**In plain terms:** after optional setup, the skill list that used to fill the start
-of every request shrinks to a short topic map — about 3.3 kB for a 355-skill
-library, roughly 97% smaller than the native catalog. A topic browse usually
-completes in one response, and exploring further pages at that library size adds
-nothing extra. These are transport measurements on synthetic libraries: they say
-nothing yet about how well generated topic cards match real tasks, or about
-provider token savings. The sections below are the technical protocol and dated
-snapshots behind that summary.
+## Complete first request on Pi 1.9.1
 
-This document separates current deterministic transport checks from historical
-real-provider evidence. Results from different discovery contracts are not
-interchangeable.
+`npm run bench:request` launches the actual Pi CLI against a loopback provider.
+The three runs use the same skill files, working directory, model, host tools and user
+message. The server counts the complete HTTP body, including tool declarations.
+The third run adds synthetic topic cards to the isolated optimizer profile.
+
+| Installed skills | Stock Pi | Optimizer defaults | With prepared cards |
+| ---: | ---: | ---: | ---: |
+| 1 | 6,226 B | 8,095 B | 8,095 B |
+| 8 | 8,487 B | 8,914 B | 8,518 B |
+| 128 | 47,395 B | 15,920 B | 8,528 B |
+| 512 | 172,195 B | 17,706 B | 8,528 B |
+
+Measured on Windows with Node 26.3.0. Temporary path length affects byte counts.
+The declared tools alone occupy 2,841 B with stock Pi and 4,489 B with the plugin
+in this fixture. The sample cards share one topic. More topics increase directory
+size, and browsing or loading a skill adds subsequent requests. The experiment
+measures the first turn and excludes card generation. It supplies no provider
+billing, cache-hit or real-task relevance measurements.
+
+## Complete skill lookup on Pi 1.9.1
+
+The same command also asks for a verification label present only in a skill body.
+Every trial starts with a fresh agent directory, so an earlier lookup cannot reveal
+the answer through the recent-skills list. The scripted provider follows the native
+file path, loads a visible skill by name, or browses once when it sees only the
+topic. The benchmark checks the browse result, executes the tool with Pi and accepts
+the final answer only after the label reaches the provider. Counts include every
+request body, tool schema and repeated message up to that answer.
+
+| Skills | Stock Pi | Default optimizer | Prepared topic cards |
+| ---: | ---: | ---: | ---: |
+| 1 | 13,111 B · 2 requests | 16,795 B · 2 | 16,781 B · 2 |
+| 8 | 17,633 B · 2 | 21,317 B · 2 | 17,627 B · 2 |
+| 128 | 95,449 B · 2 | 36,351 B · 2 | 32,948 B · 3 |
+| 512 | 345,049 B · 2 | 39,923 B · 2 | 32,948 B · 3 |
+
+These are reproducible transport measurements on Windows, Node 26.3.0. On this
+128-skill task, cards reduced the first request by 46% relative to the default
+index. The extra browse brought the saving over the completed task down to 9%.
+The script follows a successful path on its first try. It measures the cost of
+that path and leaves discovery accuracy and billing to separate evaluations.
+
+## Live model skill selection
+
+On 2026-12-11, `openai-codex/gpt-6-luna` at low reasoning used Pi 1.9.1's
+Responses adapter. The harness called Pi's skill formatter and the optimizer's
+catalog and ranking code with about 400 simulated skills, hand-assigned topics and
+in-memory skill bodies. Each required skill contained a distinct answer code.
+The six requests covered a color-palette exception, a release comparison, an
+Italian time-zone question, a two-skill task, an exact name and a task requiring
+no skill. Each case ran once per mode.
+
+| Catalog | Correct answer and only required skills loaded | Model requests | Total input tokens | Of which cached | Output tokens |
+|---|---:|---:|---:|---:|---:|
+| Native Pi format | 6/6 | 11 | 252,123 | 45,312 | 221 |
+| Compact index | 6/6 | 11 | 36,989 | 5,632 | 215 |
+| Topic cards | 6/6 | 15 | 17,814 | 0 | 393 |
+
+The topic directory used 51.8% fewer total input tokens than the compact index
+and took four extra requests. All four free-form searches picked the same topic
+even when the required skill was outside it. The query-assisted search still
+surfaced the skills. Tag choice alone would be a poor measure of success here.
+
+A second trial used two pairs of skills with opaque names and identical descriptions.
+Four tasks required choosing between inclusive and exclusive ledger conventions, or
+between leaving chart values blank and interpolating them. Every search surfaced the
+right candidate. What differed was whether the model could tell *which one to load*.
+
+| Information visible in the card | Correct final answers | Correct answer and only required skills loaded | Model requests | Total input tokens |
+|---|---:|---:|---:|---:|
+| Shared description only | 3/4 | 1/4 | 17 | 28,933 |
+| A sentence giving the applicable condition | 4/4 | 4/4 | 12 | 15,919 |
+| The same sentence also indexed for ranking | 4/4 | 4/4 | 12 | 15,059 |
+
+The distinguishing sentences were supplied by the experimenter using the skill
+bodies. This tests the value of displaying an accurate condition. Init only sees
+names and descriptions, so the trial gives no evidence that it can infer a hidden
+condition. The plain-card run exhausted its five-request limit on the chart
+interpolation case. Keeping that failure in the denominator matters.
+
+We tested card generation separately with the actual init prompt, batch
+serializer and validator. Two formulations each described four skill pairs and
+one control pair with identical metadata. Stock init retained the applicable
+condition with the right polarity in 16/16 informative cards. Adding an explicit
+instruction to preserve that condition also scored 16/16. Neither invented a
+condition for the four control cards. On a stricter score requiring both the
+precise action and condition, the extra sentence improved 14/16 to 16/16, with
+both differences in the same batch formulation. All four model responses passed
+validation. The small comparison supports putting discriminators in source
+descriptions and keeping the existing init prompt.
+
+Both tables count provider-reported input including cache reads. Cache writes
+were zero. Totals cover 78 scored model requests. Three provider-rejected setup
+requests and one local setup failure were excluded. Arms ran partly concurrently.
+One draw per case, one model, and different observed cache hits limit any
+inference about latency, billing or success on other tasks. Everyday project
+sessions and personal skill collections were outside this experiment.
+
+## Indirect queries on a public skill catalog
+
+We fixed 13 office and out-of-scope requests before reading the descriptions
+of eight public Anthropic skills. All eight expected entries were present in
+the pinned snapshot. Local search ranked the right skill first on **5/6 English
+requests** and in the first two on **6/6**. It returned **no candidates on
+4/4 Italian requests** against those English descriptions. Of three unrelated
+requests, two correctly returned nothing. A request to debug a Go HTTP handler
+incorrectly suggested internal communications and Word documents. [Public catalog snapshot](https://github.com/anthropics/skills/tree/c82f95bc9d46711013adb11f692bcd915f559ce0/skills)
+
+The Go result matched ordinary terms such as `status` and `requests`. Its
+confidence was 0.216, above two correct English first results (0.182 and
+0.187). Raising a single cutoff to reject that query would lose both correct
+matches. A first-place result by itself says little about the evidence for it.
+
+This tests the default lexical ranker and prefetch, with no generated cards,
+model translation or learned profile. Reproduce from a source checkout with
+`node --import tsx scripts/public-ranking-bench.ts <local-anthropics-skills-clone>`.
+The script contains all 13 queries and reads the eight Git blobs at the pinned
+commit. It needs no network or model after that commit is available locally.
+
+## Duplicate-description audit speed
+
+An exact algorithm improved the library audit itself. The old audit computed
+Jaccard similarity against earlier descriptions until it found a duplicate.
+The new audit still checks candidates exactly and reports the first qualifying
+skill in source order. When that direct scan gets expensive, it indexes the
+least frequent terms first and skips pairs whose token sets cannot reach the
+threshold. The index lives only for that explicit audit. [Set-similarity joins and prefix filtering](https://archives.iw3c2.org/www2008/papers/pdf/p131-xiaoA.pdf)
+
+| Synthetic descriptions | Previous full audit | New full audit |
+|---|---:|---:|
+| 2,000 with shared vocabulary and scattered duplicates | 266 ms | 23 ms |
+| 10,000 with shared vocabulary and scattered duplicates | 6,152 ms | 132 ms |
+| 10,000 near-identical descriptions | 57 ms | 55 ms |
+| 10,000 descriptions in interleaved duplicate groups | 75 ms | 70 ms |
+
+These are median wall times over three runs per implementation on Windows,
+Node 26.3.0, with each workload running in a separate process. The full reports
+matched byte for byte on all six size/distribution combinations. The mixed
+10,000-skill fixture reported 1,398 duplicates. Process peak memory grew from
+143 to 147 MiB there. An adversarial catalog with many shared candidate terms
+can still require many exact comparisons. The ongoing diagnostic runs with
+`node --import tsx scripts/audit-bench.ts`. That diagnostic compares the
+old duplicate search alone against the whole current audit, and verifies the
+ordered duplicate matches. The table above measured the full audit on both sides.
+
+## What other harnesses and retrieval research contribute
+
+| Approach | Decision for Skill Optimizer |
+|---|---|
+| Explicit, on-demand activation | OpenCode and Gemini CLI expose skill metadata and load a chosen skill. Pi already supports that workflow. Shortening a large metadata catalog and preserving the host's grants are where the extension adds value. [OpenCode skills](https://opencode.ai/docs/skills/) · [Gemini CLI implementation](https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/tools/activate-skill.ts) |
+| Scope descriptions for similar skills | SkillRouter found that concealing skill bodies made routing harder among overlapping candidates. In our four ambiguous tasks, showing one distinguishing condition helped the model load the intended skill. For authors, put the input format, prerequisite or exclusion that separates two skills in their descriptions. Init reads those descriptions. [SkillRouter](https://arxiv.org/abs/2603.22455) |
+| Two-stage phrase ranking | Re-ranking eight close lexical matches by adjacent word pairs corrected one held-out skill query and regressed another. A guide that excluded the requested operation contained the exact phrase. Held-out top-one skill accuracy stayed at 8/10. Tools rose from 8/10 to 9/10. Runtime ranking stays unchanged on this evidence. Reproduce with `node --import tsx scripts/ranking-phrase-bench.ts`. [Term-dependence model](https://ciir.cs.umass.edu/pubfiles/ir-387.pdf) · [Elasticsearch rescoring](https://www.elastic.co/docs/reference/elasticsearch/rest-apis/rescore-search-results) |
+| Token-budgeted graphs | Aider ranks referenced symbols in a codebase. Graph-of-Skills retrieves bundles along dependency and workflow edges. Both have a source of relationships to rank. Here a declared skill is a name and a description, and a shared topic can denote *alternative* procedures. Implicit dependencies would require additional evidence before the plugin could load them reliably. [Aider's repository map](https://aider.chat/docs/repomap.html) · [Graph-of-Skills](https://aclanthology.org/2026.emnlp-main.2614/) |
+| Masking, summarization and prompt caching | SWE-agent experiments found that simple masking can compete with summarization. Across other tasks, cached-prefix pricing and extra agent steps can reverse the savings from masking. Keep exact recovery for shortened output and preserve Pi's historical model and tool changes. The host regression test checks all four transcript positions around a duplicate result and retrieves the full original. [The Complexity Trap](https://arxiv.org/abs/2508.21433) · [Context Has a Price](https://arxiv.org/abs/2611.22238) |
+
+Two cache effects remain visible on Pi. With the compact index, a two-turn SDK
+trace showed an 864-character human message including prefetch on its first turn
+and the original 22-character message when replayed on the second. In a separate
+three-turn local OpenAI Chat trace, returning to the same set of active tools
+placed one definition fifth where it had previously been second. Neither fixture
+measured a provider bill. Carrying every prefetch forward also consumes context,
+and Pi's Responses path supports incremental tool changes. The plugin leaves
+declaration order to Pi. [Pi's Responses adapter](https://github.com/earendil-works/pi/blob/v1.9.1/packages/ai/src/api/openai-responses-shared.ts) · [OpenAI prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching)
 
 ## Tag-directory qualification (2026-11-10 snapshot)
 
@@ -435,7 +588,7 @@ not model, startup or terminal-redraw timings.
 
 For interactive development, load the checkout with `pi -e ./src/index.ts` and
 exercise status, audit, search and verbatim skill loading. CI defines Windows,
-Linux and macOS jobs on Node 26.3 and the current 26.x; inspect the jobs for the
+Linux and macOS jobs on Node 22.19 and the current 26.x; inspect the jobs for the
 commit under review rather than treating a configured matrix as a passing run.
 
 ### Packed release qualification
@@ -454,14 +607,8 @@ root with the test-only `PI_SKILL_OPTIMIZER_TEST_PACKAGE` variable, then run
 `node --import tsx --test test/host-runtime.test.ts`. Leave the variable unset for
 ordinary source-suite runs.
 
-Run `npm run smoke:blackbox -- <absolute-unpacked-package-root>` with the current
-development Pi, and repeat against Pi 1.0.1 by setting `PI_CLI` to that CLI and
-passing its exact version as the second argument:
-`npm run smoke:blackbox -- <absolute-unpacked-package-root> 1.0.1`.
-Keep the historical host's internal Pi packages on that same version too:
-Pi 1.0.1 used caret ranges, so installing its CLI alone can pull incompatible
-newer companion packages. Use an isolated host fixture with aligned versions;
-do not change the optimizer's wildcard host peers to construct this test.
+Run `npm run smoke:blackbox -- <absolute-unpacked-package-root>` with the pinned Pi host.
+To qualify another installation of the same host, set `PI_CLI` to its CLI entry point.
 The black-box fixture model is local and needs no provider key. Packed loader,
 offline command and tool checks qualify the tested artifact and host pair; they
 do not establish live-provider init quality.

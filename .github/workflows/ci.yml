@@ -17,7 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        node: ["26.3.0", "26"]
+        node: ["22.19.0", "26"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -33,4 +33,16 @@ jobs:
       - run: npm run bench:ranking
       - run: npm run bench:perf
       - run: npm run bench:output
+      - name: Verify complete skill lookup requests on Pi
+        if: runner.os == 'Linux' && matrix.node == '22.19.0'
+        run: npm run bench:request
       - run: npm pack --dry-run
+      - name: Load and exercise the packed extension on Pi
+        shell: bash
+        run: |
+          package_dir="$(mktemp -d)"
+          archive="$(npm pack --silent --pack-destination "$package_dir")"
+          tar -xzf "$package_dir/$archive" -C "$package_dir"
+          unpacked="$(cd "$package_dir/package" && node -p 'process.cwd()')"
+          PI_SKILL_OPTIMIZER_TEST_PACKAGE="$unpacked" node --import tsx --test test/host-runtime.test.ts
+          npm run smoke:blackbox -- "$unpacked"

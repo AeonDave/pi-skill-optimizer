@@ -9,20 +9,20 @@ const searchResult = {
 		type: "text" as const,
 		text: JSON.stringify({
 			results: [
-				{ name: "mcp__issues__find", description: "Search issue tracker tickets", score: 2.75, matchedTerms: ["tickets"], matchedFields: ["description", "schemaText"] },
-				{ name: "mcp__issues__update", description: "Update an issue", score: 1.25, matchedTerms: ["issue"], matchedFields: ["name"] },
-				{ name: "mcp__issues__create", description: "Create a ticket", score: 0.5, matchedTerms: ["ticket"], matchedFields: ["description"] },
+				{ name: "issue_tracker_find", description: "Search issue tracker tickets", score: 2.75, matchedTerms: ["tickets"], matchedFields: ["description", "schemaText"] },
+				{ name: "issue_tracker_update", description: "Update an issue", score: 1.25, matchedTerms: ["issue"], matchedFields: ["name"] },
+				{ name: "issue_tracker_create", description: "Create a ticket", score: 0.5, matchedTerms: ["ticket"], matchedFields: ["description"] },
 			],
 			total: 11,
 			nextCursor: "td1:abc:issue:3",
 			confidence: "high",
 			failOpen: false,
-			activated: ["mcp__issues__find", "mcp__issues__update"],
+			activated: ["issue_tracker_find", "issue_tracker_update"],
 		}),
 	}],
 };
 
-test("registered renderers support the floor context without keybinding helpers", () => {
+test("registered renderers use Pi's keybinding hint and preserve renderer shell policy", () => {
 	type Renderers = NonNullable<ReturnType<ToolRendererResolver>>;
 	type RenderContext = Parameters<NonNullable<Renderers["renderResult"]>>[3];
 	let resolve: ToolRendererResolver | undefined;
@@ -33,13 +33,17 @@ test("registered renderers support the floor context without keybinding helpers"
 	for (const name of ["optimizer_tool_search", "skill_search"]) {
 		const renderers: Renderers = resolve(name, () => base)!;
 		assert.equal(renderers.renderShell, "self", "search projections preserve the next renderer's shell policy");
-		// Pi 1.0.1 supplies these fields; it has no keyHint/keyText or outputPad.
-		const context = {
-			args: { action: "search", query: "tickets" }, toolCallId: "floor-render", invalidate() {},
+		const context: RenderContext = {
+			args: { action: "search", query: "tickets" }, toolCallId: "search-render", invalidate() {},
 			lastComponent: undefined, state: {}, cwd: process.cwd(), executionStarted: true,
 			argsComplete: true, isPartial: false, expanded: false, showImages: false, isError: false,
-		} as RenderContext;
-		assert.equal("keyHint" in context, false);
+			durationMs: undefined, outputPad: 2,
+			keyText: () => "ctrl+g",
+			keyHint(key, description) {
+				assert.equal(key, "app.tools.expand");
+				return `ctrl+g ${description}`;
+			},
+		};
 		const theme = { fg: (_color: string, text: string) => text } as never;
 		const result = { ...(name === "optimizer_tool_search" ? searchResult : { content: [{ type: "text" as const, text: JSON.stringify({
 			total: 1, items: [{ name: "ticket-guidance", summary: "Review ticket evidence.", tags: ["review"] }], usedChars: 160,
@@ -49,7 +53,7 @@ test("registered renderers support the floor context without keybinding helpers"
 			return renderers.renderResult!(result, { expanded, isPartial: false }, theme, context).render(120).join("\n");
 		};
 		assert.match(renderers.renderCall!(context.args, theme, context).render(120).join("\n"), /search.*tickets/);
-		assert.match(render(false), /expand tool output for details/i);
+		assert.match(render(false), /ctrl\+g to expand details/i);
 		assert.match(render(true), name === "optimizer_tool_search" ? /Matched fields: description, schemaText/ : /Tags: review/);
 		context.isError = true;
 		assert.match(render(false), /tool error output/);
@@ -59,7 +63,7 @@ test("registered renderers support the floor context without keybinding helpers"
 			context.args = { action: "load", name: "ticket-guidance" };
 			const loaded = { content: [{ type: "text" as const, text: "# Full instructions\nRead every source.\n" }], details: {} };
 			const output = renderers.renderResult!(loaded, { expanded: true, isPartial: false }, theme, context).render(120).map((line) => line.trimEnd()).join("\n");
-			assert.match(output, /# Full instructions\nRead every source\./);
+			assert.match(output, /  # Full instructions\n  Read every source\./);
 		}
 	}
 });
@@ -68,24 +72,24 @@ test("optimizer tool search renderer shows a concise preview and a complete expa
 	const compact = formatOptimizerToolSearchResult(searchResult, false, "ctrl+o to expand details").join("\n");
 	assert.match(compact, /issue tracker tickets/i);
 	assert.match(compact, /3 of 11 results/);
-	assert.match(compact, /mcp__issues__find/);
+	assert.match(compact, /issue_tracker_find/);
 	assert.match(compact, /More results available/);
 	assert.match(compact, /ctrl\+o to expand details/);
-	assert.doesNotMatch(compact, /Confidence: high|Matched fields|td1:abc|Activated: mcp__/);
+	assert.doesNotMatch(compact, /Confidence: high|Matched fields|td1:abc|Activated: issue_tracker_/);
 	assert.ok(compact.split("\n").length <= 5, "collapsed output stays to counts, at most three results, and one hint");
 
 	const expanded = formatOptimizerToolSearchResult(searchResult, true, "ctrl+o to expand details").join("\n");
 	for (const expected of [
 		"Confidence: high",
 		"Fail-open: no",
-		"mcp__issues__find",
+		"issue_tracker_find",
 		"Search issue tracker tickets",
 		"Score: 2.75",
 		"Matched terms: tickets",
 		"Matched fields: description, schemaText",
 		"Next cursor: td1:abc:issue:3",
-		"Activated: mcp__issues__find, mcp__issues__update",
-		"mcp__issues__create",
+		"Activated: issue_tracker_find, issue_tracker_update",
+		"issue_tracker_create",
 	]) assert.ok(expanded.includes(expected), `expanded view omitted ${expected}`);
 	assert.doesNotMatch(expanded, /[{}]/, "the known response should not be presented as raw JSON");
 });

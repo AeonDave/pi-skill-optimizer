@@ -3,8 +3,6 @@
  * counts. Extraction guard outcomes are separate event counters.
  */
 
-export type SavingsArea = "skills" | "tools" | "output";
-
 export interface SavingsByArea {
 	skills: number;
 	tools: number;
@@ -172,10 +170,6 @@ export function subtractProviderCacheTelemetry(a: ProviderCacheTelemetry, b: Pro
 		cacheWrite: Math.max(0, a.cacheWrite - b.cacheWrite),
 		totalCost: Math.max(0, a.totalCost - b.totalCost),
 	};
-}
-
-export function totalExtractionEvents(telemetry: ExtractionTelemetry): number {
-	return Object.values(telemetry).reduce((sum, value) => sum + value, 0);
 }
 
 export function toStatsFile(

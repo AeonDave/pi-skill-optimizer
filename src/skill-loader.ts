@@ -1,4 +1,4 @@
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import {
 	searchSkillCatalog,
@@ -73,6 +73,7 @@ export function createSkillRegistry(
 	options: SkillRegistryOptions = {},
 ): SkillRegistry {
 	const maxResourceBytes = Math.max(1, Math.trunc(options.maxResourceBytes ?? 1_048_576));
+	if (!Number.isSafeInteger(maxResourceBytes)) throw new RangeError("Skill resource byte cap must be finite");
 	const records = new Map<string, RegistryRecord>();
 	for (const input of inputs) {
 		const name = input.name.trim();
@@ -97,11 +98,26 @@ export function createSkillRegistry(
 	};
 	const resolveRecord = (record: RegistryRecord): string => containedPath(record.baseDir, record.filePath);
 	const readBounded = (location: string): string => {
-		const stats = statSync(location);
-		if (stats.size > maxResourceBytes) {
+		const fd = openSync(location, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
+		try {
+			const stats = fstatSync(fd);
+			if (!stats.isFile()) throw new Error("Skill resource is not a regular file");
+			if (stats.size > maxResourceBytes) throw new RangeError(`Skill resource exceeds ${maxResourceBytes} bytes`);
+
+			const buffer = Buffer.allocUnsafe(Math.min(maxResourceBytes + 1, 64 * 1024));
+			const chunks: Buffer[] = [];
+			let size = 0;
+			while (size <= maxResourceBytes) {
+				// One extra byte distinguishes a file exactly at the limit from growth after fstat.
+				const count = readSync(fd, buffer, 0, Math.min(buffer.length, maxResourceBytes + 1 - size), null);
+				if (count === 0) return Buffer.concat(chunks, size).toString("utf8");
+				chunks.push(Buffer.from(buffer.subarray(0, count)));
+				size += count;
+			}
 			throw new RangeError(`Skill resource exceeds ${maxResourceBytes} bytes`);
+		} finally {
+			closeSync(fd);
 		}
-		return readFileSync(location, "utf8");
 	};
 	return Object.freeze({
 		skills,

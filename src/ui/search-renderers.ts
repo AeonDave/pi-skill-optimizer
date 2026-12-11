@@ -36,25 +36,34 @@ export function registerSearchToolRenderers(pi: ExtensionAPI): void {
 		const base = next();
 		if (toolName !== TOOL_SEARCH_NAME && toolName !== SKILL_SEARCH_NAME) return base;
 		const isOptimizerSearch = toolName === TOOL_SEARCH_NAME;
+		const padOutput = base?.renderShell === "self";
 		return {
 			...base,
 			renderCall(args, theme, context) {
+				const component = context.lastComponent instanceof Text
+					? context.lastComponent : new Text("", padOutput ? context.outputPad : 0, 0);
 				if (isOptimizerSearch) {
 					const rawQuery = isRecord(args) && typeof args.query === "string" ? cleanText(args.query) : "(query unavailable)";
 					const query = context.expanded ? rawQuery : clip(rawQuery, 120);
-					return new Text(`${theme.fg("toolTitle", "tool search")} ${query}`, 0, 0);
+					component.setText(`${theme.fg("toolTitle", "optimizer tool search")} ${query}`);
+					return component;
 				}
 				const call = getSkillCallTarget(args);
 				const target = context.expanded ? cleanText(call.target) : clip(call.target, 120);
-				return new Text(`${theme.fg("toolTitle", `skill ${call.action}`)} ${target}`, 0, 0);
+				component.setText(`${theme.fg("toolTitle", `skill ${call.action}`)} ${target}`);
+				return component;
 			},
 			renderResult(result, options, theme, context) {
-				const expansionHint = "expand tool output for details";
+				const expansionHint = context.keyHint("app.tools.expand", "to expand details");
 				const skillAction = isRecord(context.args) ? context.args.action : undefined;
 				const lines = isOptimizerSearch
 					? formatOptimizerToolSearchResult(result, options.expanded, expansionHint, context.isError)
 					: formatSkillSearchResult(result, skillAction, options.expanded, expansionHint, context.isError);
-				return new Text(lines.map((line, index) => index === 0 ? theme.fg("toolTitle", line) : line).join("\n"), 0, 0);
+				const component = context.lastComponent instanceof Text
+					? context.lastComponent : new Text("", padOutput ? context.outputPad : 0, 0);
+				const color = context.isError ? "error" : "toolTitle";
+				component.setText(lines.map((line, index) => index === 0 ? theme.fg(color, line) : line).join("\n"));
+				return component;
 			},
 		};
 	});

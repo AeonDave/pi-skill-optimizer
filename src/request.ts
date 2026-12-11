@@ -122,9 +122,12 @@ function collectContent(value: unknown, text: string[], used: Set<string>, allow
 	}
 }
 
-function normalizeRole(value: unknown, fallback?: string): string | undefined {
-	if (typeof value !== "string" || value.length === 0) return fallback;
-	return value === "model" ? "assistant" : value;
+function messageRole(record: Record<string, unknown>, fallback?: string): string | undefined {
+	if (typeof record.role === "string" && record.role) return record.role === "model" ? "assistant" : record.role;
+	// Google Interactions and Responses use typed input items, including model and tool steps.
+	if (record.type === "model_output") return "assistant";
+	if (record.type === "user_input") return "user";
+	return record.type === undefined || record.type === "message" || record.type === "input_text" ? fallback : undefined;
 }
 
 function messageSourceId(record: Record<string, unknown>): string | undefined {
@@ -151,7 +154,9 @@ function collectItem(
 	if (!record) return;
 	const fragments: string[] = [];
 	collectToolCalls(record, usedToolNames);
-	const role = normalizeRole(record.role, fallbackRole);
+	const type = typeof record.type === "string" ? record.type.toLowerCase() : undefined;
+	if (isNonHumanContentRecord(record, type)) return;
+	const role = messageRole(record, fallbackRole);
 	const allowText = role !== undefined && TEXT_MESSAGE_ROLES.has(role);
 	if (record.content !== undefined) collectContent(record.content, fragments, usedToolNames, allowText);
 	if (record.parts !== undefined) collectContent(record.parts, fragments, usedToolNames, allowText);
@@ -247,7 +252,7 @@ function appendToMessage(value: unknown, fallbackRole: string | undefined, appen
 	}
 	const record = asRecord(value);
 	if (!record) return undefined;
-	const role = normalizeRole(record.role, fallbackRole);
+	const role = messageRole(record, fallbackRole);
 	if (role !== "user") return undefined;
 	const type = typeof record.type === "string" ? record.type.toLowerCase() : undefined;
 	if (isNonHumanContentRecord(record, type)) return undefined;

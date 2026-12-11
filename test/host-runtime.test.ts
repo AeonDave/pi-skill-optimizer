@@ -227,6 +227,26 @@ test("real Pi loader/runner handles offline status, audit, search and verbatim s
 		assert.ok(notices.some((text) => text.includes("across 2 skills")));
 
 		const tools = wrapRegisteredTools(registered, runner);
+		// Pi's ordinary context hook folds system patches into the head when a handler
+		// returns edited messages. Deduplication must preserve the earlier cached prefix.
+		const body = "A neutral observation from the fixture. ".repeat(160);
+		const observation = { role: "toolResult", toolName: "read", toolCallId: "first", content: [{ type: "text", text: body }], isError: false };
+		const head = { role: "system", content: "", sections: { model: "<model>A</model>" }, timestamp: 1 };
+		const patch = { role: "system", content: "", sections: { model: "<model>B</model>" },
+			toolsAdded: [{ name: "find", description: "Find a file", parameters: { type: "object" } }], timestamp: 2 };
+		const original = [head, observation, patch, { ...observation, toolCallId: "second" }];
+		const deduplicated = await runner.emitContext(original as never);
+		assert.deepEqual(deduplicated.slice(0, 3), original.slice(0, 3), "system and tool patches keep their positions and original bytes");
+		const duplicate = deduplicated[3];
+		assert.equal(duplicate?.role, "toolResult");
+		const reference = duplicate.content[0];
+		assert.equal(reference?.type, "text");
+		const id = reference.text.match(/same-as=(htr:[A-Za-z0-9_-]{43})/)?.[1];
+		assert.ok(id);
+		const recovery = tools.find((tool) => tool.name === "retrieve_output");
+		assert.ok(recovery);
+		assert.deepEqual((await recovery.execute("recover-observation", { id })).content, observation.content);
+		assert.deepEqual(original[3], { ...observation, toolCallId: "second" });
 		const search = tools.find((tool) => tool.name === "skill_search");
 		assert.ok(search);
 		const skillDefinition = registered.find(({ definition }) => definition.name === "skill_search")?.definition;
@@ -238,6 +258,10 @@ test("real Pi loader/runner handles offline status, audit, search and verbatim s
 			card.setExpanded(expanded);
 			return card.render(140).map((line) => replaceControlCharacters(stripTerminalSequences(line))).join("\n");
 		};
+		const miss = await search.execute("find-italian", { action: "search", query: "rivedere i confini dei moduli" });
+		assert.equal(miss.details?.total, 0);
+		const directory = await search.execute("browse-after-miss", { action: "search" });
+		assert.ok(JSON.stringify(directory.content).includes("repo-guidance"));
 		const found = await search.execute("find", { action: "search", query: "repository module boundaries" });
 		assert.ok(JSON.stringify(found.content).includes("repo-guidance"));
 		const foundSource = JSON.stringify(found.content);
@@ -456,13 +480,13 @@ test("real Pi loader/runner lets optimizer_tool_search activate initially deferr
 		const deferredPath = join(root, "deferred.ts");
 		writeFileSync(deferredPath, `export default function (pi) {
 			pi.registerTool({
-				name: "mcp__issues__find", label: "Find issues",
+				name: "issue_tracker_find", label: "Find issues",
 				description: "Find issue tracker tickets", exposure: "deferred",
 				parameters: { type: "object", properties: {} },
 				async execute() { return { content: [{ type: "text", text: "ok" }], details: {} }; },
 			});
 			pi.registerTool({
-				name: "mcp__issues__update", label: "Update issues",
+				name: "issue_tracker_update", label: "Update issues",
 				description: "Update issue tracker tickets", exposure: "codemode",
 				parameters: { type: "object", properties: {} },
 				async execute() { return { content: [{ type: "text", text: "ok" }], details: {} }; },
@@ -476,10 +500,10 @@ test("real Pi loader/runner lets optimizer_tool_search activate initially deferr
 		} as unknown as ModelRegistry;
 		const runner = new ExtensionRunner(loaded.extensions, loaded.runtime, root, session, modelRegistry);
 		const registered = runner.getAllRegisteredTools();
-		const optimizerSearchDefinition = registered.find(({ definition }) => definition.name === "optimizer_tool_search")?.definition as
-			{ reachesTools?: () => string } | undefined;
-		assert.equal(optimizerSearchDefinition?.reachesTools?.(), "all", "Pi should expose all deferred tools to the resolver");
-		for (const [name, exposure] of [["mcp__issues__find", "deferred"], ["mcp__issues__update", "codemode"]]) {
+		const optimizerSearchDefinition = registered.find(({ definition }) => definition.name === "optimizer_tool_search")?.definition;
+		assert.equal(optimizerSearchDefinition?.exposure, "model-only");
+		assert.equal(optimizerSearchDefinition?.reachesTools, undefined, "Pi's MCP readiness belongs to its own discovery tools");
+		for (const [name, exposure] of [["issue_tracker_find", "deferred"], ["issue_tracker_update", "codemode"]]) {
 			const tool = registered.find(({ definition }) => definition.name === name);
 			assert.equal((tool?.definition as { exposure?: string } | undefined)?.exposure, exposure);
 		}
@@ -500,15 +524,15 @@ test("real Pi loader/runner lets optimizer_tool_search activate initially deferr
 		});
 		await runner.emitBeforeAgentStart({ messageType: "user", prompt: "" }, { cwd: root, skills: [] });
 		await runner.emit({ type: "agent_start" });
-		assert.ok(!active.includes("mcp__issues__find"), "deferred tool was activated before search");
-		assert.ok(!active.includes("mcp__issues__update"), "codemode tool was activated before search");
+		assert.ok(!active.includes("issue_tracker_find"), "deferred tool was activated before search");
+		assert.ok(!active.includes("issue_tracker_update"), "codemode tool was activated before search");
 		const search = wrapRegisteredTools(registered, runner).find((tool) => tool.name === "optimizer_tool_search");
 		assert.ok(search);
 		const result = await search.execute("find-deferred", { query: "issue tracker tickets" });
 		const page = JSON.parse((result.content[0] as { text: string }).text) as { activated: string[] };
-		assert.deepEqual(page.activated, ["mcp__issues__find", "mcp__issues__update"]);
-		assert.ok(active.includes("mcp__issues__find"));
-		assert.ok(active.includes("mcp__issues__update"));
+		assert.deepEqual(page.activated, ["issue_tracker_find", "issue_tracker_update"]);
+		assert.ok(active.includes("issue_tracker_find"));
+		assert.ok(active.includes("issue_tracker_update"));
 		assert.equal(registered.filter(({ definition }) => definition.name === "optimizer_tool_search").length, 1, "the renderer must not register a duplicate tool");
 		const baseDefinition = registered.find(({ definition }) => definition.name === "optimizer_tool_search")?.definition;
 		assert.ok(baseDefinition);
@@ -526,7 +550,7 @@ test("real Pi loader/runner lets optimizer_tool_search activate initially deferr
 		const collapsed = render();
 		assert.match(collapsed, /tool search issue tracker tickets/i);
 		assert.match(collapsed, /results/);
-		assert.match(collapsed, /expand tool output for details/i);
+		assert.match(collapsed, /ctrl\+o.*to expand details/i);
 		assert.doesNotMatch(collapsed, /Confidence: high|Matched fields|\{"results"/, "the compact card should not expose the raw JSON payload");
 		const collapsedLines = collapsed.split("\n");
 		const click = nativeCard.handleMouse({
@@ -537,8 +561,8 @@ test("real Pi loader/runner lets optimizer_tool_search activate initially deferr
 		assert.ok(click, "a left click in the rendered result should be handled by Pi's native card");
 		const expandedByClick = render();
 		assert.match(expandedByClick, /Confidence: high/);
-		assert.match(expandedByClick, /Matched fields: description/);
-		assert.match(expandedByClick, /Activated: mcp__issues__find, mcp__issues__update/);
+		assert.match(expandedByClick, /Matched fields: name, description/);
+		assert.match(expandedByClick, /Activated: issue_tracker_find, issue_tracker_update/);
 		assert.match(expandedByClick, /Next cursor: none/, "Pi's expanded state should reveal the complete page fields");
 		const expandedLines = expandedByClick.split("\n");
 		const collapseClick = nativeCard.handleMouse({
@@ -565,9 +589,7 @@ test("catalog substitution reaches the provider payload when another extension f
 	// Root cause guard: Pi projects a `before_agent_start` handler's `systemPrompt` onto the
 	// request AFTER every `context_with_system` handler has run (Pi's
 	// `_installAgentForcedPromptProjection`), so a section-level substitution is silently
-	// discarded whenever a companion extension forces the prompt. pi-persona
-	// (src/extension/hooks.ts) and pi-persona-mind (src/index.ts) both return `systemPrompt`
-	// from `before_agent_start`, which is the normal condition in a real user session.
+	// discarded whenever a companion extension explicitly forces the prompt.
 	const packagedRoot = process.env.PI_SKILL_OPTIMIZER_TEST_PACKAGE;
 	const extensionPath = packagedRoot
 		? join(resolve(packagedRoot), "src", "index.ts")
@@ -594,7 +616,7 @@ test("catalog substitution reaches the provider payload when another extension f
 				sourceInfo: { path: filePath, source: "cli", scope: "temporary", origin: "top-level" },
 			} as Skill;
 		});
-		// A companion extension that forces the prompt, exactly like pi-persona does.
+		// An explicit full-prompt replacement exercises Pi's forced projection.
 		const companionPath = join(root, "forced-prompt.ts");
 		writeFileSync(companionPath, `export default function (pi) {
 			pi.on("before_agent_start", (event) => ({ systemPrompt: \`\${event.systemPrompt}\n\n[companion injection]\` }));
@@ -655,7 +677,7 @@ test("catalog substitution reaches the provider payload when another extension f
 			{ role: "user", content: "Review the module boundaries" },
 		];
 		const transformed = await runner.emitContext(rawMessages as never) as Array<{ role: string; content?: unknown; sections?: Record<string, unknown>; [key: string]: unknown }>;
-		assert.match(String(transformed[0]?.sections?.skills), /skill-optimizer:tags:v1/, "the section-level pass must substitute the directory");
+		assert.equal(transformed[0]?.sections?.skills, nativeSection, "the native section will be discarded by Pi on this request");
 
 		// Replay Pi's forced-prompt projection (dist/core/agent-session.js `_installAgentForcedPromptProjection`):
 		// one head holding the forced text and the current tool declarations, every system message dropped.

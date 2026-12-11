@@ -254,7 +254,7 @@ const generatedBatch = (batch: readonly SkillRef[], critical = batch.map((skill)
 
 test("generateProfileInBatches batches by size and merges every successful batch", async () => {
 	const seen: string[][] = [];
-	const result = await generateProfileInBatches(refs("a", "b", "c", "d", "e"), limits(2), async (batch, i, total) => {
+	const result = await generateProfileInBatches(refs("a", "b", "c", "d", "e"), limits(2), async (batch, _index, total) => {
 		assert.equal(total, 3); // ceil(5/2)
 		seen.push(batch.map((s) => s.name));
 		return generatedBatch(batch);

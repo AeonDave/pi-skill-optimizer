@@ -33,6 +33,26 @@ function tempDir(): string {
 	return mkdtempSync(join(tmpdir(), "skill-optimizer-test-"));
 }
 
+function withArchiveTempDirectory<T>(directory: string, run: () => T): T {
+	const keys = ["TEMP", "TMP", "TMPDIR"] as const;
+	const previous = keys.map((key) => process.env[key]);
+	try {
+		for (const key of keys) process.env[key] = directory;
+		return run();
+	} finally {
+		keys.forEach((key, index) => {
+			const value = previous[index];
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		});
+	}
+}
+
+function archiveNamespace(): string {
+	const uid = process.geteuid?.();
+	return uid === undefined ? "pi-skill-optimizer" : `pi-skill-optimizer-${uid}`;
+}
+
 function waitUntil(condition: () => boolean, timeoutMs = 10_000): void {
 	const deadline = Date.now() + timeoutMs;
 	const wait = new Int32Array(new SharedArrayBuffer(4));
@@ -421,6 +441,100 @@ test("resolving an unknown archive handle leaves the storage root uncreated", ()
 		assert.equal(existsSync(directory), false);
 		assert.ok(saveTemporaryOutput("first output", { directory }));
 		if (process.platform !== "win32") assert.equal(statSync(directory).mode & 0o777, 0o700);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("default archives follow the current temp root and lookup and cleanup create nothing", () => {
+	const root = tempDir();
+	try {
+		const first = join(root, "first");
+		const second = join(root, "second");
+		for (const directory of [first, second]) fs.mkdirSync(directory, { mode: 0o700 });
+		const id = withArchiveTempDirectory(first, () => saveTemporaryOutput("private default archive"));
+		assert.ok(id);
+		withArchiveTempDirectory(second, () => {
+			assert.equal(resolveTemporaryOutput(id), undefined);
+			assert.equal(cleanupTemporaryOutputs(), 0);
+			assert.deepEqual(readdirSync(second), []);
+		});
+		withArchiveTempDirectory(first, () => {
+			assert.equal(resolveTemporaryOutput(id), "private default archive");
+			const namespace = join(first, archiveNamespace());
+			assert.ok(existsSync(join(namespace, "outputs", `${id.slice(4)}.txt`)));
+			if (process.geteuid) assert.equal(statSync(namespace).mode & 0o777, 0o700);
+		});
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("default archive operations reject symlinks and junctions in either managed directory", () => {
+	const root = tempDir();
+	try {
+		const target = join(root, "target");
+		const directory = join(target, "outputs");
+		const id = saveTemporaryOutput("never touch this other archive", { directory, now: 1_000, ttlMs: 200 });
+		assert.ok(id);
+		for (const linkedComponent of ["namespace", "outputs"]) {
+			const fixture = join(root, linkedComponent);
+			const namespace = join(fixture, archiveNamespace());
+			fs.mkdirSync(fixture, { mode: 0o700 });
+			if (linkedComponent === "namespace") {
+				fs.symlinkSync(target, namespace, "junction");
+			} else {
+				fs.mkdirSync(namespace, { mode: 0o700 });
+				fs.symlinkSync(directory, join(namespace, "outputs"), "junction");
+			}
+			withArchiveTempDirectory(fixture, () => {
+				assert.equal(resolveTemporaryOutput(id, { now: 1_050 }), undefined);
+				assert.equal(cleanupTemporaryOutputs({ now: 2_000 }), 0);
+				assert.equal(saveTemporaryOutput("must stay unarchived"), undefined);
+			});
+		}
+		assert.equal(resolveTemporaryOutput(id, { directory, now: 1_050 }), "never touch this other archive");
+		assert.equal(readdirSync(directory).length, 2);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("POSIX default archives retain private legacy receipts and ignore foreign or shared roots", { skip: !process.geteuid }, (t) => {
+	const root = tempDir();
+	const legacy = join(root, "pi-skill-optimizer");
+	const directory = join(legacy, "outputs");
+	try {
+		const id = saveTemporaryOutput("existing legacy receipt", { directory, now: 1_000, ttlMs: 500 });
+		assert.ok(id);
+		withArchiveTempDirectory(root, () => {
+			assert.equal(resolveTemporaryOutput(id, { now: 1_100 }), "existing legacy receipt");
+			assert.equal(saveTemporaryOutput("existing legacy receipt", { now: 1_200, ttlMs: 1_000 }), id);
+			assert.equal(resolveTemporaryOutput(id, { now: 1_800 }), "existing legacy receipt");
+			fs.chmodSync(legacy, 0o777);
+			assert.equal(resolveTemporaryOutput(id, { now: 1_800 }), undefined);
+			assert.equal(cleanupTemporaryOutputs({ now: 3_000 }), 0);
+			fs.chmodSync(legacy, 0o700);
+			const local = saveTemporaryOutput("separate current archive", { now: 1_900, ttlMs: 5_000 });
+			assert.ok(local);
+			const originalLstat = fs.lstatSync;
+			const foreign = t.mock.method(fs, "lstatSync", (path: Parameters<typeof originalLstat>[0]) => {
+				const info = originalLstat(path);
+				if (path === legacy) info.uid = process.geteuid!() + 1;
+				return info;
+			});
+			syncBuiltinESMExports();
+			try {
+				assert.equal(resolveTemporaryOutput(id, { now: 1_800 }), undefined);
+				assert.equal(cleanupTemporaryOutputs({ now: 3_000 }), 0);
+				assert.equal(resolveTemporaryOutput(local, { now: 3_000 }), "separate current archive");
+			} finally {
+				foreign.mock.restore();
+				syncBuiltinESMExports();
+			}
+			assert.equal(cleanupTemporaryOutputs({ now: 3_000 }), 1);
+			assert.deepEqual(readdirSync(directory), []);
+		});
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

@@ -1,7 +1,7 @@
 /** Pure, view-only deduplication of repeated large tool-result text. */
 
 import { createHash } from "node:crypto";
-import { DEFAULT_OUTPUT_PATTERNS } from "./output.ts";
+import { DEFAULT_OUTPUT_PATTERNS, OUTPUT_LINE_SEPARATOR } from "./output.ts";
 
 export interface HistoryToolResult {
 	content: unknown;
@@ -78,7 +78,7 @@ function textContent(content: unknown): TextualContent | undefined {
 }
 
 function matchesProtectedEvidence(text: string, patterns: readonly RegExp[]): boolean {
-	const lines = text.split(/\r?\n/);
+	const lines = text.split(OUTPUT_LINE_SEPARATOR);
 	for (const pattern of patterns) {
 		for (const line of lines) {
 			pattern.lastIndex = 0;
@@ -131,9 +131,8 @@ export function deduplicateToolResultHistory<T extends HistoryToolResult>(
 		if (result.isError === true || result.is_error === true) continue;
 		const extracted = textContent(result.content);
 		if (!extracted) continue;
-		// In Unicode mode this range matches only unpaired surrogates, not emoji.
 		// UTF-8 hashing would replace them and create ambiguous recovery handles.
-		if (/[\uD800-\uDFFF]/u.test(extracted.text)) continue;
+		if (!extracted.text.isWellFormed()) continue;
 		const bytes = Buffer.byteLength(extracted.text, "utf8");
 		if (bytes < minBytes || matchesProtectedEvidence(extracted.text, patterns)) continue;
 		const id = artifactId(extracted.fingerprint);

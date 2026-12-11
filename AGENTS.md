@@ -4,9 +4,9 @@
 
 Pi extension that reduces repeated request tokens through one AUTO discovery contract, dynamic tool activation, and recoverable tool-output reduction. TypeScript is loaded by Pi through jiti without a build step.
 
-Runtime floor: Pi 1.0.1 and Node.js 26.3. Use current Pi APIs; do not add shims for older runtimes. Reading existing user profiles is a data-preservation requirement, not a promise of support for old Pi versions.
+Runtime floor: Pi 1.9.1 and Node.js 22.19, matching Pi. Use current Pi APIs; do not add shims for older runtimes. Reading existing user profiles is a data-preservation requirement, not a promise of support for old Pi versions.
 
-Development host packages and integration tests currently target Pi 1.8.0; keep all three Pi development packages aligned. Wildcard peers remain host-provided.
+Development host packages and integration tests currently target Pi 1.9.1; keep all three Pi development packages aligned. Wildcard peers remain host-provided.
 
 ## Package distribution
 
@@ -27,6 +27,7 @@ npm run bench
 npm run bench:ranking
 npm run bench:perf
 npm run bench:output
+npm run bench:request
 npm run smoke:blackbox -- <absolute-unpacked-package-root>
 npm run corpus:build
 npm run bench:real
@@ -57,8 +58,8 @@ Remote corpus and provider runs are explicit and never part of `npm test`.
 - `src/model-call.ts` - shared abort boundary for model calls, including providers that do not settle after cancellation.
 - `src/stats.ts` - savings and authoritative provider telemetry v3.
 - `src/persistence.ts` - atomic replacement, lock-serialized additive deltas, and content-addressed output archives.
-- `src/corpus.ts` - HMAC identifiers, irreversible sanitization, private corpus schema, and evidence labels.
-- `src/evaluation.ts` - paired discovery, tool, output, cache, token, cost, and safety metrics.
+- `scripts/lib/corpus.ts` - HMAC identifiers, irreversible sanitization, private corpus schema, and evidence labels.
+- `scripts/lib/evaluation.ts` - paired discovery, tool, output, cache, token, cost, and safety metrics.
 - `src/config.ts` - AUTO defaults, project/global normalization, provider scope, and boolean bypass.
 - `src/index.ts` - Pi hooks, state, activation, `skill_search`, `optimizer_tool_search`, `retrieve_output`, diagnostics, and commands.
 - `scripts/bench.ts` - deterministic AUTO invariants.
@@ -78,7 +79,7 @@ Remote corpus and provider runs are explicit and never part of `npm test`.
 - Exact names and profile phrases match whole normalized token sequences, never character substrings (`git` is not an exact match for `digital`). Cache catalog-derived features, not mutable caller objects or query-specific scores.
 - Prefetch is separate from the base and appends only selected skill names and descriptions (catalog metadata, not full `SKILL.md` instructions) to the latest genuine human block.
 - A nonempty host `systemPromptOptions.sections.skills` is opaque ownership by another extension: skip only skill catalog rewriting/prefetch in both request passes, retain metadata/resolver and tool grants, and report the `custom` outcome. Observe the shared section after all start handlers so extension order cannot change this policy.
-- Apply the catalog substitution both as the `context_with_system` section rewrite and again at `before_provider_request`: any extension that returns `systemPrompt` from `before_agent_start` makes Pi re-project a pre-rendered head after `context_with_system`, discarding section-level rewrites. The request-time pass must be an identity operation when the section pass already reached the payload.
+- Plan catalog substitution and any prefetch in `context_with_system` while Pi retains human/custom provenance. Among named sections, transform only `skills`. Preserve the native model switch patch, project instructions, `codemode`, and `mcp_servers`. An explicit forced prompt is projected after the context hook. Prepare its unique matching skills section in context and apply that exact replacement at `before_provider_request`, accounting once upon a verified match. Ordinary structured requests skip the provider pass.
 - Never derive intent from tool or function results, assistant text, injected context, or image metadata.
 - Overlay insertion is idempotent, minimally clones the modified provider branch, and preserves identity without a target.
 - Empty input must not manufacture a ranking signal.
@@ -93,20 +94,22 @@ Remote corpus and provider runs are explicit and never part of `npm test`.
 ## Dynamic tool invariants
 
 - Keep core, configured, already used, and bounded predicted tools active.
-- Keep `optimizer_tool_search` active while searchable definitions remain; preserve Pi's built-in `tool_search` when the host activates it.
+- Preserve the host grant for `optimizer_tool_search` and leave Pi's `tool_search` and active MCP tools under host control. `optimizer_tool_search` is model-only. Inactive `mcp__` tools are discoverable through Pi's native tools, which own schema declarability and server readiness.
+- Skip proactive pruning when codemode is active to preserve the current callable direct tools. Restore optimizer deferrals only within the observed baseline when its resolver is absent.
 - Search is paginated and activates bounded results through Pi's runtime API.
 - Never strand an in-progress provider tool loop by deactivating a used tool.
 - Bound schema indexing work so recursive or large schemas cannot dominate processing.
 - Empty or unrelated input preserves protected tools.
 - Replan at each `before_agent_start`, not every provider/tool event. Retain used and explicitly searched tools within the current baseline; distinguish the optimizer's own selection from an external active-set change and honor that new baseline. Never restore tools removed by a persona restriction. Schema routing is not a replacement for host authorization.
 - Refresh config at session/agent start and explicit commands; hot hooks reuse it without reloading profile/usage or losing pending deltas. The environment bypass stays immediate.
-- Custom tool failures must throw: Pi does not treat an `isError` field returned by `execute` as a failed tool call.
+- Optimizer resolver validation and lookup failures throw through Pi's tool error path.
 
 ## Output and history invariants
 
 - Reducers fail open and use real UTF-8 bytes.
 - Nested results with Pi's explicit `parentToolCallId` are programmatic data: never rewrite them or count output savings for them.
-- Never return reduced output unless the complete archive was written.
+- Preserve `structuredContent` when rewriting top-level text. Respect recovery for Pi-native truncated results.
+- Emit output or history recovery handles only while Pi exposes model-only `retrieve_output`. Archive the complete original before returning reduced output.
 - Recovery text contains an opaque content identifier, never an archive path.
 - `retrieve_output` verifies content identity and supports bounded lines.
 - Preserve source LF/CRLF/CR terminators in recovered pages; beyond EOF returns empty. Resolver results must not be reduced again.
@@ -117,7 +120,7 @@ Remote corpus and provider runs are explicit and never part of `npm test`.
 - RTK ownership is per result. Skip only shell output RTK already handled; read, web, MCP, and other eligible results remain available.
 - History keeps the first large successful result and changes only later exact copies with recoverable artifacts.
 - Admit history artifacts within the session's 128-handle capacity; do not emit a handle and then evict an earlier visible one. New duplicates fail open when full.
-- Never deduplicate errors, protected evidence, images, mixed media, or small results.
+- Apply history deduplication in `context_with_system` so model and tool patches stay in place. Never deduplicate errors, protected evidence, images, mixed media, or small results.
 - A second pass cannot be larger or more destructive.
 
 ## Persistence and telemetry invariants
@@ -150,7 +153,7 @@ Remote corpus and provider runs are explicit and never part of `npm test`.
 - Output or history changes require focused tests and `npm run bench:output`.
 - Other pure modules require their corresponding suites.
 - Hook or config changes require `npm run typecheck`, then `pi -e ./src/index.ts` with status, audit, and search/load smoke paths.
-- Release candidates require `smoke:blackbox` against the unpacked npm tarball with the current development Pi and the supported Pi 1.0.1 floor. The default expected version follows the development manifest; select another CLI with `PI_CLI` and pass its exact version as the second argument (for example `<package-root> 1.0.1`). The fixture model is local and needs no provider key.
+- Release candidates require `smoke:blackbox` against the unpacked npm tarball with the pinned Pi host. Its default expected version follows the development manifest. Set `PI_CLI` to qualify an independently installed copy. The fixture model is local and needs no provider key.
 - Run focused tests after edits, then all local gates before a completion claim.
 - Never invoke `corpus:build` or `bench:real` implicitly.
 

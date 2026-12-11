@@ -194,6 +194,23 @@ test("appendToLatestHumanInput skips pi-persona pseudo-turns", () => {
 	assert.equal(next.messages[2].content, identity.content);
 });
 
+test("Google Interactions model outputs and tool steps cannot become human input", () => {
+	const steps = [
+		{ type: "user_input", content: [{ type: "text", text: "human question" }] },
+		{ type: "model_output", content: [{ type: "text", text: "assistant answer" }] },
+		{ type: "function_call", id: "c1", name: "lookup", arguments: {} },
+		{ type: "function_result", call_id: "c1", result: [{ type: "text", text: "tool reply" }] },
+		{ type: "future_step", content: [{ type: "text", text: "unknown provenance" }] },
+	];
+	const payload = { input: steps };
+	const normalized = normalizeRequest(payload);
+	assert.equal(extractRequestQuery(normalized), "human question");
+	assert.deepEqual([...normalized.usedToolNames], ["lookup"]);
+	const next = appendToLatestHumanInput(payload, "metadata") as typeof payload;
+	assert.equal(next.input[0]!.content![0]!.text, "human question\nmetadata");
+	assert.deepEqual(next.input.slice(1), steps.slice(1));
+});
+
 test("appendToLatestHumanInput returns identity without genuine human text", () => {
 	const payload = { messages: [{ role: "tool", content: "output" }] };
 	assert.equal(appendToLatestHumanInput(payload, "overlay"), payload);

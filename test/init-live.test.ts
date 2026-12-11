@@ -35,6 +35,7 @@ function liveRuntime(skillCount = 2, immediateCalls = 0) {
 	let release!: () => void;
 	const blocked = new Promise<void>((resolve) => { release = resolve; });
 	const ctx = {
+		isProjectTrusted: () => true,
 		cwd: root, mode: "tui", hasUI: true, model: { provider: "test", id: "test-model" },
 		modelRegistry: {
 			complete(model: unknown, request: { messages: Array<{ content: Array<{ text: string }> }> }) {
@@ -129,6 +130,22 @@ test("cancel stops a stalled init, prevents late saves, and leaves no running ti
 		t.mock.timers.tick(10_000);
 		assert.equal(runtime.widgets.length, count);
 		assert.equal(existsSync(getProfilePaths(runtime.root).global), false, "an aborted response cannot checkpoint later");
+	} finally { runtime.cleanup(); }
+});
+
+test("revoking project trust before a batch completes prevents its checkpoint", async () => {
+	const runtime = liveRuntime();
+	try {
+		const running = runtime.command("init");
+		await nextTick();
+		assert.equal(runtime.calls(), 1);
+		runtime.ctx.isProjectTrusted = () => false;
+		runtime.release();
+		await running;
+		const paths = getProfilePaths(runtime.root);
+		assert.equal(existsSync(paths.global), false);
+		assert.equal(existsSync(paths.project), false);
+		assert.equal(runtime.calls(), 1);
 	} finally { runtime.cleanup(); }
 });
 

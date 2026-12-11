@@ -8,6 +8,8 @@
  * the deterministic reducer, then to the original text.
  */
 
+export const OUTPUT_LINE_SEPARATOR = /\r\n|\n|\r/;
+
 /** Evidence that may not be discarded by either reduction strategy. */
 export const DEFAULT_OUTPUT_PATTERNS: readonly RegExp[] = [
 	/\b(error|errors|errno|failed|failure|fatal|panic|exception|traceback|stack\s?trace|denied|refused|cannot|unable|timed?\s?out|segfault|core dumped|assert(ion)?)\b/i,
@@ -232,7 +234,7 @@ export function protectedEvidenceLines(
 	const limit = Number.isFinite(max) ? Math.max(0, Math.floor(max)) : Number.POSITIVE_INFINITY;
 	if (limit === 0) return [];
 	const out: string[] = [];
-	for (const line of text.split(/\r?\n/)) {
+	for (const line of text.split(OUTPUT_LINE_SEPARATOR)) {
 		if (matchesAny(line, patterns)) {
 			out.push(line);
 			if (out.length >= limit) break;
@@ -281,7 +283,7 @@ function unchangedResult(text: string, lines: number, bytes: number): OutputRedu
 export function reduceOutput(text: string, options: Partial<OutputReduceOptions> = {}): OutputReduceResult {
 	const opts = resolveOptions(options);
 	const fromBytes = utf8ByteLength(text);
-	const lines = text.split(/\r?\n/);
+	const lines = text.split(OUTPUT_LINE_SEPARATOR);
 	const fromLines = lines.length;
 
 	if (fromLines <= opts.maxLines && fromBytes <= opts.maxBytes) return unchangedResult(text, fromLines, fromBytes);
@@ -331,7 +333,7 @@ function lineCounts(lines: readonly string[]): Map<string, number> {
 }
 
 function stripOuterEmptyLines(text: string): string[] {
-	const lines = text.split(/\r?\n/);
+	const lines = text.split(OUTPUT_LINE_SEPARATOR);
 	while (lines[0] === "") lines.shift();
 	while (lines.at(-1) === "") lines.pop();
 	return lines;
@@ -398,7 +400,7 @@ export function validateExtractedOutput(
 	extracted: string,
 	options: ExtractValidationOptions = {},
 ): ExtractValidationResult {
-	const originalLines = original.split(/\r?\n/);
+	const originalLines = original.split(OUTPUT_LINE_SEPARATOR);
 	const fromBytes = utf8ByteLength(original);
 	const extractedLines = stripOuterEmptyLines(extracted);
 	if (extractedLines.length === 0) return fallbackExtraction(original, "empty-extraction", options);

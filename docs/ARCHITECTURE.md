@@ -12,7 +12,7 @@ hooks execute.
 | Boundary | Responsibility | Contract |
 | --- | --- | --- |
 | Skills | `skill-loader.ts`, `catalog.ts`, `skills.ts` | Exact source resolution, immutable browsable cards, and one local lexical ranker. Search metadata never substitutes for loaded instructions. |
-| Requests | `request.ts`, `optimize.ts` | Human-text provenance, stable catalog substitution and minimal cloning. Both Pi request passes use the same transformation. |
+| Requests | `request.ts`, `optimize.ts` | Pi transcript roles determine prefetch. The provider hook applies a prepared substitution only when Pi projects a forced system prompt. |
 | Tools | `tools.ts` | Bounded schema evidence, ranking and activation plans. The integration layer owns the host's permitted baseline. |
 | Results | `output.ts`, `output-pipeline.ts`, `history.ts` | Reduction algorithms, one strategy/validation/archive sequence, and exact duplicate handling. Originals remain recoverable before a reduced result is returned. |
 | Setup | `profile.ts`, `generate.ts`, `init-profile.ts`, `init-worker.ts`, `init-progress.ts` | Profile rules, bounded generation, scoped checkpoints, provider activity and disposable UI. Each accepted checkpoint advances committed coverage. |
@@ -52,13 +52,13 @@ In this mode the main model interprets the current task, chooses category tags, 
 
 Catalog mode does not automatically select or prefetch a skill. `critical` and configured `alwaysSkills` names appear as stable metadata hints, not as loaded instructions, forced tool activations or overlays. The model must choose to browse and then explicitly load a relevant exact name. The optimizer makes no per-language query keys, embedding calls, or hidden per-turn model calls: discovery decisions occur in the existing Pi turn, while tag filtering and BM25F search run locally. Init is explicit model work.
 
-The catalog directory is used only when the profile has current semantic catalog metadata and the resolver is permitted. If pi-persona or another host policy withholds `skill_search`, AUTO leaves the native Pi skill catalog unchanged and does not re-enable the resolver. This directory-first behavior deliberately trades the old per-skill all-name prompt for a smaller taxonomy and paginated discovery; it does not guarantee that the model will browse or select the right skill.
+The catalog directory requires current semantic catalog metadata and a skill resolver the model can reach. Pi may hide `skill_search` from direct declarations and expose it through `codemode`. AUTO keeps discovery available through either route. When the host withholds both, Pi keeps its native skill catalog. The smaller topic directory can add a browse request, and the model still chooses which skills to load.
 
 ### Honest status contract
 
 A nonempty host `systemPromptOptions.sections.skills` explicitly gives another extension ownership of the skills section, for example to preload selected worker instructions. AUTO preserves it opaquely in both request passes: catalog-shaped examples inside the instructions are not rewritten, and no discovery prefetch is added. The shared host options are read after all start handlers, independent of extension registration order and whether a handler mutates or replaces the sections object. Host skill metadata stays indexed for explicit `skill_search` loading when granted; this policy grants no tools and leaves tool/output optimization active. It requires no user setting or protocol marker. The actual catalog outcome is `custom`, displayed as `custom section kept` in status and `catalog custom` in the session status line.
 
-The configured profile mode is not evidence of what a request received, so `optimizePayload` also returns a `catalogOutcome`: `replaced` when the native `<available_skills>` block really left the returned payload in favour of the tag directory or the compact index, and `native` plus the guard that kept it otherwise — `no-catalog-profile`, `no-native-catalog`, `resolver-unavailable`, `extension-catalog-unregistered`, `registry-mismatch`, `directory-overflow`, `render-failed`, `quarantined-source`, or `not-smaller`. The outcome is derived from the existing guard chain and never relaxes it: a `replaced` result is recorded only after the substitution was applied, and the never-worse fallback reports `not-smaller` because the rejected payload keeps the native catalog. Both request passes feed the report: `context_with_system` records each request's first outcome, and `before_provider_request` overwrites it only with a decisive one, so a forced system prompt that discarded the section rewrite surfaces as `replaced` instead of the unwritten mode. `/skill-optimizer status` prints this as `last catalog:` next to the configured mode, and the session status line appends `catalog replaced` or `catalog native (<reason>)`.
+The `last catalog` field in `/skill-optimizer status` reports the latest request's outcome. A successful substitution reports `replaced`, with `small-catalog-index` when the all-name index fits inside the tag directory. A preserved native catalog reports the guard responsible, such as `resolver-unavailable`, `registry-mismatch`, `directory-overflow`, or `not-smaller`. For a forced prompt, the status reports `forced-projection-unconfirmed` until the provider hook observes the exact source section and substitutes the prepared bytes. Replaying the same payload cannot increase the recorded savings.
 
 ## Explicit initialization and recovery
 
@@ -101,19 +101,9 @@ session teardown also clears the widget and its timer. See the
 
 AUTO extracts intent only from genuine human text in Anthropic, OpenAI Chat and Responses, Gemini, Mistral, and Pi's structured `pi-messages` request shapes. A catalog may live in a system or developer block, but neither is treated as human intent. Assistant text, tool or function results, injected context, image metadata, and empty input cannot create a ranking signal.
 
-At runtime, catalog optimization and usage extraction run in Pi's `context_with_system` hook,
-before provider conversion erases custom-message provenance. Native `custom`, `bashExecution`,
-`branchSummary`, `compactionSummary` and `toolResult` messages remain intact and cannot become
-the query or overlay target. Structured system sections and tool declarations are preserved;
-request-local clones do not modify persisted conversation entries.
+Pi 1.9.1 supplies the transcript and its incremental prompt patches to `context_with_system`. AUTO can replace the native `skills` section. Project instructions, `codemode`, `mcp_servers` and the model identity section retain their own bytes, including any catalog examples they contain. Pi owns model-switch patches. An unchanged catalog retains its stable base across turns and model changes. Native `custom`, `bashExecution`, `branchSummary`, `compactionSummary` and `toolResult` entries preserve their provenance. Only a `before_agent_start` with `messageType: "user"` updates the last human prompt used for output extraction and tool routing.
 
-Pi 1.2+ distinguishes user starts in `before_agent_start` (`messageType: "user"` with `prompt`)
-from custom-triggered starts (`messageType: "custom"` with `message`). Only a user prompt updates the
-last human request and drives tool activation. A custom start has no routing signal, so optimizer
-activation fails open across permitted named tools while retaining protected, used, and searched
-tools; custom message text is ignored even if the event also carries a `prompt` property. The
-previous human request remains available to output extraction. On Pi 1.0, the supported event has no
-`messageType` discriminator, so its string `prompt` continues to identify user intent.
+If another extension explicitly returns `systemPrompt`, Pi projects that text after `context_with_system`. AUTO checks for a unique copy of the effective native skills section in that text or a standalone native catalog. It prepares the substitution and any no-card prefetch while Pi still exposes the original human and custom roles. The `before_provider_request` hook replaces the exact source section in a provider system field and leaves user messages and tool schemas alone. Ordinary structured requests skip this second pass. Request-local transformations leave the persisted transcript intact.
 
 In the compatible no-card path, ranking uses exact matching, BM25F, bounded name and alias typo recovery, reciprocal-rank fusion, diversity, profile evidence, and decayed usage evidence. It scores full source descriptions, then appends a bounded set of verbatim skill names and descriptions (not the full `SKILL.md` instructions) to the latest human block. That legacy overlay is separate from the stable prefix, fingerprinted, idempotent, and omitted when there is no valid target. Current catalog mode has no automatic lexical overlay.
 
@@ -131,7 +121,7 @@ These legacy activation hints do not auto-select skills in semantic catalog mode
 
 ## Dynamic tools
 
-AUTO keeps protected and predicted tools active and leaves the rest behind `optimizer_tool_search`. Search is bounded and paginated. A returned result is activated through Pi's runtime API without replacing already active tools. Core, configured, and previously used tools remain callable, so an in-progress tool loop cannot be stranded. Pi's built-in `tool_search` remains active when the host enables it. Weak or absent routing signal fails open to every permitted tool; safety wins, but that request may retain the full schema cost.
+AUTO keeps protected and predicted tools active and defers other tools in its current selection to `optimizer_tool_search`. The model-only resolver ranks the catalog, pages results, and adds matching tools to Pi's active set. Core, configured, and previously used tools stay active. Weak or absent routing evidence keeps the permitted baseline. When codemode is active, AUTO skips proactive deferral to preserve the direct tools callable from scripts. If Pi withholds the optimizer resolver's model declaration, AUTO restores its own deferrals within the current host selection.
 
 Tool owners supply the routing descriptions and parameter contracts. The offline measurement
 command attributes bytes to those declarations in captured provider requests. A trial on 19
@@ -148,9 +138,9 @@ tool names, descriptions and other bounded schema fields remain searchable.
 Enumerating the object's own keys still costs O(number of keys) in JavaScript.
 Property collections within budget keep their canonical key order.
 
-Selection is recalculated before each agent run, not just the first request. Used tools and explicit search results stay active within the current discovery baseline. The optimizer records its own applied selection; an external removal starts a new baseline instead of silently restoring old tools, while additive host activations are retained. This lets pi-persona narrow a session without optimizer helpers reappearing. An identical set is not an observable change; call-time permissions remain the authority.
+Selection is recalculated before each agent run. Used tools and explicit search activations stay active within the current baseline. The optimizer observes Pi's active set, including changes made by later run-start handlers. An external removal establishes a new baseline and stops discovery of previously inactive extension tools. Additive Pi activations are retained. An unchanged active set contains no evidence of a separate permission change. Host exclusions and call-time permission checks remain authoritative.
 
-Inactive `deferred` and `codemode` tools remain discoverable while the optimizer's tool resolver is permitted; inactive direct and hidden tools are not silently added. `optimizer_tool_search` declares its transitive tool reach to Pi 1.3. This is schema routing, not authorization: another extension's call-time permission checks remain authoritative.
+Optimizer search can also reach extension tools registered with `deferred` or `codemode` exposure before an external narrowing. Native MCP tools stay under Pi's discovery and schema policy. The optimizer preserves active MCP tools and Pi's `tool_search`. Pi's native search can declare eligible deferred MCP tools, while codemode can find and call MCP schemas that Pi keeps out of provider declarations.
 
 See Pi's [extension and dynamic-tool API](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md).
 
@@ -160,14 +150,11 @@ The default `smart` reducer is deterministic and UTF-8 byte-aware. It preserves 
 
 Homogeneous JSON object arrays may use a lossless columnar form after an exact internal round trip. With `outputMode: "extract"` and an explicit `outputModel`, sufficiently large text may first use model-assisted extraction. Extracted content must be an ordered verbatim subsequence, retain protected evidence, and provide material savings. Rejection falls back to smart reduction, then to the original.
 
-Before AUTO returns any reduced result, it stores the complete original in a local, immutable, content-addressed archive. Provider-visible recovery text contains only an opaque identifier. `retrieve_output` verifies and resolves that identifier with bounded line access.
+Before AUTO returns any reduced result, it stores the complete original in a local, immutable, content-addressed archive. Provider-visible recovery text contains only an opaque identifier. The model-only `retrieve_output` tool verifies and resolves that identifier with bounded line access. When Pi hides or removes that declaration, new output and history remain verbatim.
 
-Savings include the recovery label and are checked before an archive write. The optimizer's own resolver results are exempt from reduction, avoiding a second handle in place of the original you just requested. Custom-tool failures throw through Pi's error path instead of returning a success-shaped error object.
+Savings include the recovery label and are checked before an archive write. Resolver results and Pi-native truncated results with their own continuation or full-output path stay verbatim. When AUTO reduces a top-level result's text, it preserves Pi's `structuredContent`. Optimizer tools throw validation and lookup errors through Pi's tool error path.
 
-Nested `tool_result` events identified by Pi's `parentToolCallId` are also exempt.
-Their content can be parsed by a codemode caller before it reaches the model;
-changing JSON shape or appending a recovery footer would break that caller.
-They contribute no output-reduction savings.
+Nested `tool_result` events identified by Pi's `parentToolCallId` keep their exact content and contribute zero output-reduction savings. Codemode scripts can parse the results directly.
 
 The output hook delegates strategy selection, validation, complete-result savings
 and archive acceptance to `output-pipeline.ts`. Model extraction and init share
@@ -184,6 +171,8 @@ strings also fail open. Exact recovery retains the source's original line ending
 it does not normalize Windows output to LF.
 
 History deduplication keeps the first large successful result intact and replaces only later exact copies. Errors, images, mixed media, small results, text blocks with extra metadata, and protected evidence are never deduplicated. A recovery reference must be strictly smaller than the original even when the configured eligibility threshold is zero.
+
+The extension edits those results in Pi's `context_with_system` transcript. A model change or tool declaration between the original and the duplicate stays at its original position. This also preserves the preceding messages that a provider can reuse from its prompt cache.
 
 History admits at most 128 distinct recovery artifacts per session. Existing
 handles remain valid; once capacity is reached, new duplicate payloads stay

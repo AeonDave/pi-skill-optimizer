@@ -1,5 +1,5 @@
 import type { OutputConfig } from "./config.ts";
-import { hasMinimumSavings, isExcludedCommand, reduceJsonArrayColumnar, reduceOutput, utf8ByteLength, validateExtractedOutput } from "./output.ts";
+import { hasMinimumSavings, isExcludedCommand, OUTPUT_LINE_SEPARATOR, reduceJsonArrayColumnar, reduceOutput, utf8ByteLength, validateExtractedOutput } from "./output.ts";
 import type { ExtractionTelemetry, ProviderCacheTelemetry } from "./stats.ts";
 
 export interface OutputExtraction {
@@ -28,8 +28,9 @@ export async function reduceToolOutput(
 ): Promise<OutputReduction> {
 	const result: OutputReduction = { text, removedChars: 0 };
 	ports.signal.throwIfAborted();
+	if (config.mode === "off" || !text.isWellFormed()) return result;
 	const fromBytes = utf8ByteLength(text);
-	if (config.mode === "off" || (text.split(/\r?\n/).length <= config.maxLines && fromBytes <= config.maxBytes)) return result;
+	if (fromBytes <= config.maxBytes && text.split(OUTPUT_LINE_SEPARATOR).length <= config.maxLines) return result;
 	const limits = {
 		maxLines: config.maxLines, maxBytes: config.maxBytes,
 		minSavingsBytes: config.minSavingsBytes, minSavingsRatio: config.minSavingsRatio,

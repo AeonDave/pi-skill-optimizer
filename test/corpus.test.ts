@@ -12,7 +12,7 @@ import {
 	sanitizeCatalogSkills,
 	stableCorpusId,
 	validateCorpusV1,
-} from "../src/corpus.ts";
+} from "../scripts/lib/corpus.ts";
 
 const SALT = "private-corpus-test-salt-v1";
 

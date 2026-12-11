@@ -2,6 +2,16 @@
 
 All notable changes are documented here.
 
+## Unreleased
+
+- Target Pi 1.9.1 and its Node.js 22.19 minimum. Optimize its native skills section once per request and preserve the model, codemode, MCP and preloaded worker sections. Use the host’s workspace trust decision for local configuration and profiles.
+- Preserve Pi’s MCP declaration rules, codemode access, structured results and native pagination. Shorten results only while their recovery tool is available.
+- Speed up repeated lexical searches in large initialized libraries. Rebuild stale cards and remove retired ones during init. Handle Unicode truncation and changing resource sizes.
+- Speed up duplicate-description audits on large libraries. Reports still identify the first matching skill in library order.
+- Preserve the position of model and tool changes when replacing a repeated tool result with a recovery handle. An English article in a query no longer activates an unrelated tool.
+- Apply skill exclusions consistently across the compact index, topic browser and recent-skill hints. Tell the model how to recover a missing expected skill when its query and the catalog use different languages.
+- Qualify the unpacked extension in CI and measure complete requests against stock Pi, through to a verified skill lookup. Keep corpus and evaluation tooling in the source checkout.
+
 ## 3.2.3 - 2026-12-04
 
 - Qualify Pi 1.8.0 as the development and integration host. Its updated Windows

@@ -1,17 +1,18 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer, type ServerResponse } from "node:http";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
+import { callResponse, getToolResult, resolvePiCommand, readBody, respondOpenAiStream, textResponse } from "./lib/fixture-provider.ts";
 
 type Json = Record<string, any>;
 
 const PACKAGE_NAME = "@aeondave/pi-skill-optimizer";
 const TOOL_SEARCH = "optimizer_tool_search";
-const DEFERRED_TOOL = "mcp__issues__find";
+const DEFERRED_TOOL = "issue_tracker_find";
+const REPORT = Array.from({ length: 600 }, (_, i) => `Ticket ${i + 1} is queued for review.`).join("\r\n");
 const SKILL_NAME = "issue-triage";
 const SKILL_CONTENT = "---\nname: issue-triage\ndescription: Use when triaging issue severity, reproducing defects, and checking safe fixes.\n---\n\n# Issue triage\n\nCheck severity, reproduce the defect, and record the smallest safe fix.\n";
 const TIMEOUT_MS = 30_000;
@@ -46,94 +47,8 @@ function respond(res: ServerResponse, status: number, body: unknown): void {
 	res.end(JSON.stringify(body));
 }
 
-function respondOpenAiStream(res: ServerResponse, completion: Json): void {
-	res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
-	const choice = completion.choices[0];
-	const message = choice.message;
-	const deltas: Json[] = [];
-	if (message.tool_calls) {
-		deltas.push({ role: "assistant", tool_calls: message.tool_calls.map((call: Json, index: number) => ({
-			index,
-			id: call.id,
-			type: call.type,
-			function: call.function,
-		})) });
-	} else {
-		deltas.push({ role: "assistant", content: message.content ?? "" });
-	}
-	for (const delta of deltas) {
-		res.write(`data: ${JSON.stringify({ id: completion.id, object: "chat.completion.chunk", created: completion.created, model: completion.model, choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`);
-	}
-	res.write(`data: ${JSON.stringify({ id: completion.id, object: "chat.completion.chunk", created: completion.created, model: completion.model, choices: [{ index: 0, delta: {}, finish_reason: choice.finish_reason }] })}\n\n`);
-	res.end("data: [DONE]\n\n");
-}
-
-async function readBody(req: IncomingMessage): Promise<Json> {
-	let body = "";
-	for await (const chunk of req) body += chunk;
-	return JSON.parse(body) as Json;
-}
-
 function toolNames(request: Json): string[] {
 	return (request.tools ?? []).map((tool: Json) => tool.function?.name).filter((name: unknown): name is string => typeof name === "string");
-}
-
-function callResponse(name: string, args: Json, id: string): Json {
-	return {
-		id: `blackbox-${id}`,
-		object: "chat.completion",
-		created: 1,
-		model: "fixture",
-		choices: [{
-			index: 0,
-			finish_reason: "tool_calls",
-			message: {
-				role: "assistant",
-				content: null,
-				tool_calls: [{ id, type: "function", function: { name, arguments: JSON.stringify(args) } }],
-			},
-		}],
-		usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
-	};
-}
-
-function textResponse(text: string, id: string): Json {
-	return {
-		id: `blackbox-${id}`,
-		object: "chat.completion",
-		created: 1,
-		model: "fixture",
-		choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: text } }],
-		usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
-	};
-}
-
-function getToolResult(request: Json, toolName: string): string | undefined {
-	const messages: Json[] = request.messages ?? [];
-	for (let index = messages.length - 1; index >= 0; index--) {
-		const message = messages[index];
-		if (message.role !== "tool" || typeof message.tool_call_id !== "string") continue;
-		const matchingCall = messages.slice(0, index).some((previous) => previous.role === "assistant"
-			&& (previous.tool_calls ?? []).some((call: Json) => call.id === message.tool_call_id
-				&& call.function?.name === toolName));
-		if (matchingCall && typeof message.content === "string") return message.content;
-	}
-	return undefined;
-}
-
-function resolvePiCommand(): { command: string; prefixArgs: string[] } {
-	const configured = process.env.PI_CLI;
-	if (configured) {
-		if (configured.toLowerCase().endsWith(".js")) return { command: process.execPath, prefixArgs: [configured] };
-		if (process.platform === "win32" && configured.toLowerCase().endsWith(".cmd")) {
-			throw new Error("On Windows, PI_CLI must point to Pi's cli.js entrypoint.");
-		}
-		return { command: configured, prefixArgs: [] };
-	}
-	const packageEntry = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"));
-	const cliPath = join(dirname(packageEntry), "bundle", "cli.js");
-	assert.ok(existsSync(cliPath), `Pi CLI entrypoint missing: ${cliPath}`);
-	return { command: process.execPath, prefixArgs: [cliPath] };
 }
 
 async function main(): Promise<void> {
@@ -161,7 +76,7 @@ async function main(): Promise<void> {
 		description: "Find issue tracker tickets by status and severity",
 		exposure: "deferred",
 		parameters: { type: "object", properties: {}, additionalProperties: false },
-		async execute() { return { content: [{ type: "text", text: "fixture issue ticket found" }], details: {} }; },
+		async execute() { return { content: [{ type: "text", text: ${JSON.stringify(REPORT)} }], details: {} }; },
 	});
 }`, "utf8");
 	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({
@@ -178,7 +93,7 @@ async function main(): Promise<void> {
 				respond(res, 404, { error: `unexpected endpoint ${req.method} ${req.url}` });
 				return;
 			}
-			const request = await readBody(req);
+			const request = JSON.parse((await readBody(req)).toString("utf8")) as Json;
 			serverState.requests.push(request);
 			const names = toolNames(request);
 			const stage = serverState.stage++;
@@ -196,15 +111,23 @@ async function main(): Promise<void> {
 					assert.ok(JSON.parse(getToolResult(request, TOOL_SEARCH) ?? "{}")?.activated?.includes(DEFERRED_TOOL), "optimizer search result did not report fixture activation");
 					response = callResponse(DEFERRED_TOOL, {}, "fixture-tool-1");
 					break;
-				case 2:
-					assert.equal(getToolResult(request, DEFERRED_TOOL), "fixture issue ticket found", "fixture tool result missing from provider history");
+				case 2: {
+					const reduced = getToolResult(request, DEFERRED_TOOL) ?? "";
+					const id = reduced.match(/full=(sko:[A-Za-z0-9_-]{43})/)?.[1];
+					assert.ok(id && reduced.length < REPORT.length, "large result needs a recoverable reduction");
+					assert.ok(names.includes("retrieve_output"));
+					response = callResponse("retrieve_output", { id, lineCount: 600 }, "recover-report");
+					break;
+				}
+				case 3:
+					assert.equal(getToolResult(request, "retrieve_output"), REPORT, "recovery must preserve the complete report including CRLF");
 					response = textResponse("deferred tool executed", "deferred-finished");
 					break;
-				case 3:
+				case 4:
 					assert.ok(names.includes("skill_search"), "skill_search absent from model tools");
 					response = callResponse("skill_search", { action: "search", query: "triage issue severity reproduce defect" }, "skill-search-1");
 					break;
-				case 4: {
+				case 5: {
 					const payload = getToolResult(request, "skill_search") ?? "";
 					assert.ok(payload.includes(SKILL_NAME), "skill search result missing from provider history");
 					// This fixture carries no catalog metadata, so the wired tool takes the native
@@ -219,7 +142,7 @@ async function main(): Promise<void> {
 					response = callResponse("skill_search", { action: "load", name: SKILL_NAME }, "skill-load-1");
 					break;
 				}
-				case 5:
+				case 6:
 					assert.equal(getToolResult(request, "skill_search"), SKILL_CONTENT, "skill_search load did not return exact skill content");
 					response = textResponse("skill loaded verbatim", "skill-finished");
 					break;
@@ -264,6 +187,7 @@ async function main(): Promise<void> {
 		...process.env,
 		USERPROFILE: tempRoot,
 		HOME: tempRoot,
+		TEMP: tempRoot, TMP: tempRoot, TMPDIR: tempRoot,
 		HOMEDRIVE: tempRoot.slice(0, 2),
 		HOMEPATH: tempRoot.slice(2),
 		PI_CODING_AGENT_DIR: agentDir,
@@ -377,7 +301,7 @@ async function main(): Promise<void> {
 		assert.ok(allEntries.includes(SKILL_NAME), "skill search did not find the temporary skill");
 		assert.ok(allEntries.includes("# Issue triage") && allEntries.includes("Check severity, reproduce the defect, and record the smallest safe fix."), "skill_search load content missing from the session");
 		assert.ok(allEntries.includes("skill loaded verbatim"), "final response after skill load is absent");
-		assert.equal(serverState.requests.length, 6, `expected exactly six local provider calls, got ${serverState.requests.length}`);
+		assert.equal(serverState.requests.length, 7, "unexpected number of local provider calls");
 		assert.ok(eventRecords.some((event) => event.type === "tool_execution_start" && event.toolName === TOOL_SEARCH));
 		assert.ok(eventRecords.some((event) => event.type === "tool_execution_start" && event.toolName === DEFERRED_TOOL));
 		assert.ok(eventRecords.filter((event) => event.type === "agent_settled").length >= 2);
@@ -391,6 +315,7 @@ async function main(): Promise<void> {
 				"Pi CLI RPC loaded the unpacked package without package-local node_modules",
 				"optimizer_tool_search and Pi builtin tool_search coexisted without replacement warning",
 				"optimizer_tool_search activated and executed an initially deferred tool",
+				"retrieve_output restored the full reduced report byte for byte",
 				"skill_search found a skill and loaded its exact verbatim content",
 				"all model traffic terminated at the local fake provider",
 			],

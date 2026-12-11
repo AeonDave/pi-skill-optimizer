@@ -8,14 +8,14 @@ import {
 	evidenceRecall,
 	renderAvailableSkills,
 	type PrivateCorpusV1,
-} from "../src/corpus.ts";
+} from "./lib/corpus.ts";
 import {
 	aggregateEvaluationCases,
 	evaluateCase,
 	parseStrictAllowedSelection,
 	type EvaluationArm,
 	type EvaluationCaseResult,
-} from "../src/evaluation.ts";
+} from "./lib/evaluation.ts";
 import { buildExtractPrompt, reduceOutput, utf8ByteLength, validateExtractedOutput } from "../src/output.ts";
 import { normalizeProfile, type SkillOptimizerProfile } from "../src/profile.ts";
 import {

@@ -2,7 +2,7 @@
 import { chmodSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { createCatalogExampleV1 } from "../src/corpus.ts";
+import { createCatalogExampleV1 } from "./lib/corpus.ts";
 import { parseSkills } from "../src/skills.ts";
 
 const BLOCK_RE = /<available_skills>([\s\S]*?)<\/available_skills>/g;

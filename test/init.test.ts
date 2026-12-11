@@ -11,6 +11,7 @@ import { getProfilePaths } from "../src/config.ts";
 import { readStoredProfile, writeProfileFiles } from "../src/persistence.ts";
 import { hashSkill, type SkillOptimizerProfile } from "../src/profile.ts";
 import { INIT_PROFILE_VERSION } from "../src/init-prompt.ts";
+import { buildInitReadiness } from "../src/init-readiness.ts";
 import { CATALOG_TAGS } from "../src/catalog.ts";
 import { DEFAULT_INIT_BATCH_MAX_SKILLS } from "../src/generate.ts";
 
@@ -33,6 +34,7 @@ function registerExtension(): CommandHandler {
 	skillOptimizer(api);
 	assert.ok(command);
 	return (args, ctx) => {
+		ctx.isProjectTrusted ??= () => true;
 		// These fixtures define final provider responses; expose them through Pi's
 		// streaming transport while live-stream behavior is covered in init-live.test.ts.
 		ctx.modelRegistry.stream = ((_model: NonNullable<ExtensionContext["model"]>, request: Parameters<ExtensionContext["modelRegistry"]["complete"]>[1]) => {
@@ -483,6 +485,81 @@ test("repeated failed v6 migration preserves unchanged v5 hints until a source c
 		assert.equal(calls, 7, "the valid replacement is accepted in one provider call");
 		await command("init", ctx);
 		assert.equal(calls, 7, "the accepted catalog stays current without additional provider calls");
+	} finally {
+		if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("init removes retired owners during upgrades and repairs a leftover card without a hash", async () => {
+	const root = mkdtempSync(join(tmpdir(), "sko-init-retired-"));
+	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = join(root, "agent");
+	try {
+		const paths = getProfilePaths(root);
+		const current = { name: "article-editing", description: "Check article structure and revise prose." };
+		const retired = { name: "legacy-layout", description: "Prepare old layout files." };
+		const currentHash = hashSkill(current.name, current.description);
+		const retiredHash = hashSkill(retired.name, retired.description);
+		const currentCard = { summary: current.description, tags: ["documentation"] };
+		const retiredCard = { summary: retired.description, tags: ["documentation"], sourceHash: retiredHash };
+		writeProfileFiles([{
+			path: paths.global,
+			profile: {
+				critical: [retired.name], queries: { [retired.name]: ["previous guide"] }, clusters: {}, negativeHints: {},
+				catalog: { version: 1, cards: { [retired.name]: retiredCard } },
+			},
+			skillCount: 2,
+			hashes: { [current.name]: currentHash, [retired.name]: retiredHash },
+			expectedRevision: null,
+		}], INIT_PROFILE_VERSION - 1);
+		let calls = 0;
+		const ctx = {
+			cwd: root, model: { provider: "test", id: "test" },
+			modelRegistry: {
+				async complete() {
+					calls += 1;
+					return { stopReason: "stop", content: [{ type: "text", text: JSON.stringify({
+						processedSkills: [current.name], catalogCards: { [current.name]: currentCard },
+					}) }] };
+				},
+			},
+			getSystemPromptOptions: () => ({ skills: [{
+				...current, filePath: join(root, "SKILL.md"), baseDir: root,
+				disableModelInvocation: false, sourceInfo: { scope: "user" },
+			}] }),
+			ui: { notify() {}, setStatus() {} },
+		} as unknown as ExtensionContext;
+		const command = registerExtension();
+		const assertCurrent = () => {
+			const stored = readStoredProfile(paths.global);
+			assert.deepEqual(stored.hashes, { [current.name]: currentHash });
+			assert.deepEqual(stored.profile.critical, []);
+			assert.deepEqual(stored.profile.queries, {});
+			assert.deepEqual(Object.keys(stored.profile.catalog!.cards), [current.name]);
+			const readiness = buildInitReadiness({
+				scopeKey: paths.global, initVersion: INIT_PROFILE_VERSION,
+				global: { stored, skills: [current] },
+			});
+			assert.equal(readiness.status, "current");
+			return stored;
+		};
+
+		await command("init", ctx);
+		assert.equal(calls, 1);
+		const stored = assertCurrent();
+		writeProfileFiles([{
+			path: paths.global,
+			profile: { ...stored.profile, catalog: {
+				version: 1, cards: { ...stored.profile.catalog!.cards, [retired.name]: retiredCard },
+			} },
+			skillCount: 1, hashes: stored.hashes, expectedRevision: stored.revision,
+		}], INIT_PROFILE_VERSION);
+
+		await command("init", ctx);
+		assert.equal(calls, 1, "orphaned cards can be repaired from source ownership without regenerating valid cards");
+		assertCurrent();
 	} finally {
 		if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = previousAgentDir;

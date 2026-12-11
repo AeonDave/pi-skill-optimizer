@@ -17,6 +17,7 @@ import {
 	openSync,
 	readdirSync,
 	readFileSync,
+	realpathSync,
 	renameSync,
 	lstatSync,
 	unlinkSync,
@@ -35,7 +36,7 @@ const LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4));
 const OUTPUT_ARCHIVE_ID_PREFIX = "sko:";
 const OUTPUT_ARCHIVE_DIGEST_RE = /^[A-Za-z0-9_-]{43}$/;
 const OUTPUT_ARCHIVE_FILE_RE = /^([A-Za-z0-9_-]{43})\.txt$/;
-const DEFAULT_OUTPUT_ARCHIVE_DIR = join(tmpdir(), "pi-skill-optimizer", "outputs");
+const OUTPUT_ARCHIVE_NAMESPACE = "pi-skill-optimizer";
 const LEGACY_OUTPUT_ARCHIVE_TTL_MS = 7 * 24 * 60 * 60 * 1_000;
 const OUTPUT_ARCHIVE_METADATA_VERSION = 1;
 export const DEFAULT_OUTPUT_ARCHIVE_TTL_MS = 7 * 24 * 60 * 60 * 1_000;
@@ -341,8 +342,53 @@ export function saveProviderCacheTelemetryDelta(path: string, delta: ProviderCac
 	return saveStatsDeltas(path, EMPTY_SAVINGS, EMPTY_EXTRACTION_TELEMETRY, delta).cache;
 }
 
-function archiveDirectory(options: TemporaryOutputArchiveOptions): string {
-	return options.directory ?? DEFAULT_OUTPUT_ARCHIVE_DIR;
+/** Use the current temp location and verify the POSIX parents that can replace it. */
+function verifiedTemporaryRoot(uid: number | undefined): string | undefined {
+	try {
+		const root = realpathSync(tmpdir());
+		if (uid === undefined) return root;
+		let path = root;
+		for (;;) {
+			const info = lstatSync(path);
+			if (!info.isDirectory() || (info.uid !== uid && info.uid !== 0)
+				|| ((info.mode & 0o022) !== 0 && (info.mode & 0o1000) === 0)) return undefined;
+			const parent = dirname(path);
+			if (parent === path) return root;
+			path = parent;
+		}
+	} catch {
+		return undefined;
+	}
+}
+
+/** Validate each managed component, including preexisting directories and junctions. */
+function verifiedArchiveDirectory(root: string, namespace: string, uid: number | undefined, create: boolean): string | undefined {
+	const parent = join(root, namespace);
+	const directory = join(parent, "outputs");
+	for (const path of [parent, directory]) {
+		try {
+			if (create) {
+				try { mkdirSync(path, { mode: 0o700 }); }
+				catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") return undefined; }
+			}
+			const info = lstatSync(path);
+			if (!info.isDirectory() || (uid !== undefined && (info.uid !== uid || (info.mode & 0o077) !== 0))) return undefined;
+		} catch {
+			return undefined;
+		}
+	}
+	return directory;
+}
+
+function archiveDirectories(options: TemporaryOutputArchiveOptions, create = false): string[] {
+	if (options.directory !== undefined) return [options.directory];
+	const uid = process.geteuid?.();
+	const root = verifiedTemporaryRoot(uid);
+	if (!root) return [];
+	const namespace = uid === undefined ? OUTPUT_ARCHIVE_NAMESPACE : `${OUTPUT_ARCHIVE_NAMESPACE}-${uid}`;
+	const primary = verifiedArchiveDirectory(root, namespace, uid, create);
+	const legacy = uid === undefined ? undefined : verifiedArchiveDirectory(root, OUTPUT_ARCHIVE_NAMESPACE, uid, false);
+	return [primary, legacy].filter((path): path is string => path !== undefined);
 }
 
 function archiveNow(options: TemporaryOutputArchiveOptions): number {
@@ -357,20 +403,6 @@ function archiveTtl(options: TemporaryOutputArchiveOptions): number {
 
 function outputDigest(value: string | Buffer): string {
 	return createHash("sha256").update(value).digest("base64url");
-}
-
-function hasWellFormedUtf16(text: string): boolean {
-	for (let index = 0; index < text.length; index++) {
-		const unit = text.charCodeAt(index);
-		if (unit >= 0xd800 && unit <= 0xdbff) {
-			const next = text.charCodeAt(index + 1);
-			if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
-			index++;
-		} else if (unit >= 0xdc00 && unit <= 0xdfff) {
-			return false;
-		}
-	}
-	return true;
 }
 
 function digestFromArchiveId(id: string): string | undefined {
@@ -448,15 +480,18 @@ function writeOutputArchive(path: string, directory: string, text: string, diges
  * content returns the same handle and refreshes its TTL.
  */
 export function saveTemporaryOutput(text: string, options: TemporaryOutputArchiveOptions = {}): string | undefined {
-	if (!hasWellFormedUtf16(text)) return undefined;
-	const directory = archiveDirectory(options);
+	if (!text.isWellFormed()) return undefined;
 	const now = archiveNow(options);
 	const digest = outputDigest(text);
+	const directories = archiveDirectories(options, true);
+	// Refresh an existing legacy receipt in place so its saved expiry never shrinks.
+	const directory = directories.find((candidate) => existsSync(outputArchivePath(candidate, digest))) ?? directories[0];
+	if (!directory) return undefined;
 	const id = `${OUTPUT_ARCHIVE_ID_PREFIX}${digest}`;
 	const path = outputArchivePath(directory, digest);
 	const metadataPath = outputArchiveMetadataPath(directory, digest);
 	try {
-		mkdirSync(directory, { recursive: true, mode: 0o700 });
+		if (options.directory !== undefined) mkdirSync(directory, { recursive: true, mode: 0o700 });
 		return withFileLocks([metadataPath], () => {
 			let existingMtimeMs: number | undefined;
 			try {
@@ -484,7 +519,15 @@ export function saveTemporaryOutput(text: string, options: TemporaryOutputArchiv
 export function resolveTemporaryOutput(id: string, options: TemporaryOutputArchiveOptions = {}): string | undefined {
 	const digest = digestFromArchiveId(id);
 	if (!digest) return undefined;
-	const directory = archiveDirectory(options);
+	const now = archiveNow(options);
+	for (const directory of archiveDirectories(options)) {
+		const text = resolveArchivedOutput(directory, digest, now);
+		if (text !== undefined) return text;
+	}
+	return undefined;
+}
+
+function resolveArchivedOutput(directory: string, digest: string, now: number): string | undefined {
 	const path = outputArchivePath(directory, digest);
 	const metadataPath = outputArchiveMetadataPath(directory, digest);
 	if (!existsSync(path)) return undefined; // A lookup must not create the archive directory through the lock.
@@ -494,7 +537,7 @@ export function resolveTemporaryOutput(id: string, options: TemporaryOutputArchi
 			if (!info.isFile() || info.isSymbolicLink()) return undefined;
 			const expiry = readArchiveExpiry(metadataPath, info.mtimeMs);
 			if (!expiry.valid) return undefined;
-			if (archiveNow(options) > expiry.expiresAt) {
+			if (now > expiry.expiresAt) {
 				// Keep the expiry in force when a locked payload cannot be removed yet.
 				unlinkSync(path);
 				try { unlinkSync(metadataPath); } catch { /* best effort */ }
@@ -511,8 +554,11 @@ export function resolveTemporaryOutput(id: string, options: TemporaryOutputArchi
 
 /** Remove only recognized content archives whose stored or legacy expiry passed. */
 export function cleanupTemporaryOutputs(options: TemporaryOutputArchiveOptions = {}): number {
-	const directory = archiveDirectory(options);
 	const now = archiveNow(options);
+	return archiveDirectories(options).reduce((removed, directory) => removed + cleanupArchivedDirectory(directory, now), 0);
+}
+
+function cleanupArchivedDirectory(directory: string, now: number): number {
 	let removed = 0;
 	let entries;
 	try {

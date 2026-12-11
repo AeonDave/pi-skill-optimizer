@@ -25,14 +25,14 @@ import {
 	type CatalogExampleV1,
 	type OutputExampleV1,
 	type SkillExampleV1,
-} from "../src/corpus.ts";
+} from "./lib/corpus.ts";
 import {
 	getConfig,
 	getGlobalProfilePath,
 	getGlobalUsagePath,
 	getProjectProfilePath,
 } from "../src/config.ts";
-import { collectIndependentEvidenceLines } from "../src/evaluation.ts";
+import { collectIndependentEvidenceLines } from "./lib/evaluation.ts";
 import { truncateUtf8Bytes, utf8ByteLength } from "../src/output.ts";
 import { loadMergedProfile, loadUsageFile } from "../src/persistence.ts";
 import { buildUsagePrior } from "../src/usage.ts";

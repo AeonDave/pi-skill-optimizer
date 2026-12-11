@@ -225,6 +225,15 @@ export function tokenize(text: string): string[] {
 	);
 }
 
+/** Treat plain `an` as weak evidence in prose without removing it from names or indexed text. */
+export function tokenizeSearchQuery(query: string): string[] {
+	const tokens = tokenize(query);
+	if (!tokens.includes("an") || tokens.every((token) => token === "an")) return tokens;
+	// Work before case/accent folding to preserve AN, ăn and segments of identifiers.
+	const withoutArticle = query.replace(/(?<![\p{L}\p{M}\p{N}+#_./\\'’-])[Aa]n(?![\p{L}\p{M}\p{N}+#_./\\'’-])/gu, " ");
+	return withoutArticle === query ? tokens : tokenize(withoutArticle);
+}
+
 export function parseSkills(text: string): Skill[] {
 	const xmlSkills: Skill[] = [];
 	for (const match of text.matchAll(XML_SKILL_RE)) {
@@ -261,9 +270,14 @@ export function parseSkills(text: string): Skill[] {
 function truncateAtWord(text: string, maxChars: number): string {
 	if (maxChars <= 0) return "";
 	if (text.length <= maxChars) return text;
-	if (maxChars <= 3) return text.slice(0, maxChars);
-	const boundary = text.lastIndexOf(" ", maxChars - 3);
-	return `${text.slice(0, boundary >= Math.floor(maxChars / 2) ? boundary : maxChars - 3).trimEnd()}...`;
+	let end = maxChars;
+	if (maxChars > 3) {
+		const boundary = text.lastIndexOf(" ", maxChars - 3);
+		end = boundary >= Math.floor(maxChars / 2) ? boundary : maxChars - 3;
+	}
+	if (/[\uD800-\uDBFF]/u.test(text[end - 1] ?? "")) end -= 1;
+	const clipped = text.slice(0, end);
+	return maxChars <= 3 ? clipped : `${clipped.trimEnd()}...`;
 }
 
 export function compactDescription(description: string, maxChars: number): string {
@@ -284,13 +298,21 @@ export function compactDescription(description: string, maxChars: number): strin
 	return truncateAtWord(`${truncateAtWord(lead, leadBudget)}${separator}${shortRoute}`.trim(), maxChars);
 }
 
-function matchesPattern(name: string, patterns: readonly string[]): boolean {
-	const lower = name.toLocaleLowerCase("en-US");
-	return patterns.some((rawPattern) => {
+export function createSkillExclusionMatcher(patterns: readonly string[] = []): (name: string) => boolean {
+	if (patterns.length === 0) return () => false;
+	const exact = new Set<string>();
+	const prefixes: string[] = [];
+	for (const rawPattern of patterns) {
 		const pattern = rawPattern.trim().toLocaleLowerCase("en-US");
-		if (!pattern) return false;
-		return pattern.endsWith("*") ? lower.startsWith(pattern.slice(0, -1)) : lower === pattern;
-	});
+		if (!pattern) continue;
+		if (pattern === "*") return () => true;
+		if (pattern.endsWith("*")) prefixes.push(pattern.slice(0, -1));
+		else exact.add(pattern);
+	}
+	return (name) => {
+		const lower = name.toLocaleLowerCase("en-US");
+		return exact.has(lower) || prefixes.some((prefix) => lower.startsWith(prefix));
+	};
 }
 
 function denseRow(skill: Skill, intentMaxChars = DEFAULT_INTENT_MAX_CHARS): string {
@@ -303,6 +325,8 @@ function denseRow(skill: Skill, intentMaxChars = DEFAULT_INTENT_MAX_CHARS): stri
 }
 
 function renderStableBlock(skills: readonly Skill[], intentLimits: readonly number[]): string {
+	// An explicitly empty catalog needs no resolver instructions or directory rows.
+	if (skills.length === 0) return AUTO_MARKER;
 	const rows = skills.map((skill, index) => denseRow(skill, intentLimits[index] ?? 0)).join("\n");
 	return [
 		"<available_skills>",
@@ -360,6 +384,7 @@ function prepareStableCatalog(text: string, never: readonly string[]): PreparedS
 		return cached;
 	}
 
+	const isExcluded = createSkillExclusionMatcher(never);
 	const blocks = [...text.matchAll(CATALOG_RE)].map((match, blockIndex): PreparedStableCatalogBlock => {
 		const inner = match[1];
 		const parsed = parseSkills(inner);
@@ -367,7 +392,7 @@ function prepareStableCatalog(text: string, never: readonly string[]): PreparedS
 			blockIndex,
 			marked: inner.includes(AUTO_MARKER),
 			parsed,
-			retained: parsed.filter((skill) => !matchesPattern(skill.name, never)),
+			retained: never.length ? parsed.filter((skill) => !isExcluded(skill.name)) : parsed,
 		};
 	});
 	const skills = [...new Map(blocks
@@ -490,7 +515,7 @@ export function renderStableSkillCatalog(text: string, options: StableCatalogOpt
 	let usedChars = 0;
 	let intentCount = 0;
 	let nameOnlyCount = 0;
-	const next = text.replace(CATALOG_RE, (block, inner: string) => {
+	const next = text.replace(CATALOG_RE, (block) => {
 		const state = blocks[blockCursor++];
 		if (!state || state.parsed.length === 0) return block;
 		if (state.marked) {
@@ -546,6 +571,7 @@ interface TermDocument {
 	aliasLabelSet: Set<string>;
 	fuzzyLabels: string[] | undefined;
 	fuzzyLabelTrigrams: Set<string>[] | undefined;
+	marginalChars?: number;
 }
 
 interface CatalogAnalysis {
@@ -565,20 +591,8 @@ function termFrequency(tokens: readonly string[]): Map<string, number> {
 	return out;
 }
 
-function stableObject(value: unknown): unknown {
-	if (Array.isArray(value)) return value.map(stableObject);
-	if (!value || typeof value !== "object") return value;
-	return Object.fromEntries(Object.entries(value as Record<string, unknown>)
-		.sort(([a], [b]) => a.localeCompare(b))
-		.map(([key, item]) => [key, stableObject(item)]));
-}
-
 function ownRecordValue<T>(record: Readonly<Record<string, T>> | undefined, key: string): T | undefined {
 	return record && Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
-}
-
-function profileFingerprint(profile: SkillOptimizerProfile): string {
-	return createHash("sha256").update(JSON.stringify(stableObject(profile)), "utf8").digest("hex");
 }
 
 function routingIntent(description: string): string {
@@ -587,7 +601,11 @@ function routingIntent(description: string): string {
 
 function analyzeCatalog(skills: readonly Skill[], profile: SkillOptimizerProfile): CatalogAnalysis {
 	const fingerprint = catalogFingerprint(skills);
-	const cacheKey = `${fingerprint}:${profileFingerprint(profile)}`;
+	// Only example queries affect these cached fields. Cards and other profile
+	// hints may change independently and are applied outside this analysis.
+	const queries = Object.keys(profile.queries).sort().map((name) => [name, profile.queries[name]]);
+	const queryFingerprint = createHash("sha256").update(JSON.stringify(queries), "utf8").digest("hex");
+	const cacheKey = `${fingerprint}:${queryFingerprint}`;
 	const cached = analysisCache.get(cacheKey);
 	if (cached) {
 		analysisCache.delete(cacheKey);
@@ -617,7 +635,7 @@ function analyzeCatalog(skills: readonly Skill[], profile: SkillOptimizerProfile
 			intentTerms: new Set(fields.intent.keys()),
 			namePhraseTokens,
 			namePhrase: namePhraseTokens.join(" "),
-			profileQueryPhrases: profileQueries.map((phrase) => tokenize(phrase).join(" ")),
+			profileQueryPhrases: profileQueries.map((phrase) => tokenizeSearchQuery(phrase).join(" ")),
 			name: skill.name,
 			nameSuffix: undefined,
 			aliasLabels: [],
@@ -848,10 +866,11 @@ export function planSkillPrefetch(
 ): SkillPrefetchPlan {
 	const profile = options.profile ?? EMPTY_PROFILE;
 	const never = options.never ?? [];
-	const available = skills.filter((skill) => !matchesPattern(skill.name, never));
+	const isExcluded = createSkillExclusionMatcher(never);
+	const available = never.length ? skills.filter((skill) => !isExcluded(skill.name)) : skills;
 	if (available.length === 0) return emptyPlan(query, available);
 	const analysis = analyzeCatalog(available, profile);
-	const queryTokens = tokenize(query);
+	const queryTokens = tokenizeSearchQuery(query);
 	const rawTerms = unique(queryTokens);
 	const rawTermSet = new Set(rawTerms);
 	const queryPhrase = queryTokens.join(" ");
@@ -891,32 +910,30 @@ export function planSkillPrefetch(
 	addRrfSignal(fused, fuzzy, 0.8);
 	if (hasSignal) addRrfSignal(fused, normalizedUsage, 0.35, eligible);
 
-	for (let index = 0; index < available.length; index += 1) {
+	for (const index of eligible) {
 		const negative = new Set((ownRecordValue(profile.negativeHints, available[index].name) ?? []).flatMap(tokenize));
 		if (rawTerms.some((term) => negative.has(term))) fused[index] *= 0.55;
 	}
 
-	let ranked = available
-		.map((skill, index): RankedSkill => {
-			const reasons: RankReason[] = [];
-			if (exact[index] > 0) reasons.push("exact");
-			if (lexical[index] > 0) reasons.push("lexical");
-			if (fuzzy[index] > 0) reasons.push("fuzzy");
-			if ((ownRecordValue(profile.queries, skill.name)?.length ?? 0) > 0 && lexical[index] > 0) reasons.push("profile");
-			if (normalizedUsage[index] > 0 && eligible.has(index)) reasons.push("usage");
-			return {
-				skill,
-				score: fused[index] * 100,
-				lexicalScore: lexical[index],
-				exactScore: exact[index],
-				fuzzyScore: fuzzy[index],
-				usageScore: normalizedUsage[index],
-				reasons,
-				marginalChars: marginalRenderChars(skill),
-			};
-		})
-		.filter((entry, index) => hasSignal && eligible.has(index) && entry.score > 0)
-		.sort((left, right) => right.score - left.score || right.exactScore - left.exactScore || left.skill.name.localeCompare(right.skill.name));
+	let ranked = Array.from(eligible, (index): RankedSkill => {
+		const skill = available[index];
+		const reasons: RankReason[] = [];
+		if (exact[index] > 0) reasons.push("exact");
+		if (lexical[index] > 0) reasons.push("lexical");
+		if (fuzzy[index] > 0) reasons.push("fuzzy");
+		if ((ownRecordValue(profile.queries, skill.name)?.length ?? 0) > 0 && lexical[index] > 0) reasons.push("profile");
+		if (normalizedUsage[index] > 0) reasons.push("usage");
+		return {
+			skill,
+			score: fused[index] * 100,
+			lexicalScore: lexical[index],
+			exactScore: exact[index],
+			fuzzyScore: fuzzy[index],
+			usageScore: normalizedUsage[index],
+			reasons,
+			marginalChars: analysis.documents[index].marginalChars ??= marginalRenderChars(skill),
+		};
+	}).sort((left, right) => right.score - left.score || right.exactScore - left.exactScore || left.skill.name.localeCompare(right.skill.name));
 	const minTopK = clamp(Math.trunc(options.minTopK ?? 3), 0, available.length);
 	const maxTopK = clamp(Math.trunc(options.maxTopK ?? 16), minTopK, available.length);
 	const targetTopK = clamp(Math.trunc(options.targetTopK ?? 8), minTopK, maxTopK);
@@ -1162,11 +1179,71 @@ export function searchSkillCatalog(
 	};
 }
 
-function jaccard(left: ReadonlySet<string>, right: ReadonlySet<string>): number {
-	if (left.size === 0 || right.size === 0) return 0;
+function meetsDescriptionThreshold(left: ReadonlySet<string>, right: ReadonlySet<string>, threshold: number): boolean {
+	if (Math.min(left.size, right.size) / Math.max(left.size, right.size) < threshold) return false;
 	let intersection = 0;
 	for (const value of left) if (right.has(value)) intersection += 1;
-	return intersection / (left.size + right.size - intersection);
+	return intersection / (left.size + right.size - intersection) >= threshold;
+}
+
+/** Exact prefix filtering for a set similarity join, retaining source order. */
+function relatedDescriptionIndexes(tokenSets: readonly ReadonlySet<string>[], threshold: number): Array<number | undefined> {
+	const eligible: number[] = [];
+	let budget = 0;
+	for (const [index, terms] of tokenSets.entries()) {
+		if (terms.size < 5) continue;
+		eligible.push(index);
+		budget += terms.size;
+	}
+	const related: Array<number | undefined> = new Array(tokenSets.length);
+	// An early match per description is cheap in a dense catalog. Spend at most
+	// one candidate visit per indexable term occurrence before building an index.
+	let scanned = 0;
+	exhaustive: for (; scanned < eligible.length; scanned++) {
+		const index = eligible[scanned];
+		for (let offset = 0; offset < scanned; offset++) {
+			if (budget-- === 0) break exhaustive;
+			const previous = eligible[offset];
+			if (!meetsDescriptionThreshold(tokenSets[index], tokenSets[previous], threshold)) continue;
+			related[index] = previous;
+			break;
+		}
+	}
+	if (scanned === eligible.length) return related;
+
+	const frequencies = new Map<string, number>();
+	for (const index of eligible) {
+		for (const term of tokenSets[index]) frequencies.set(term, (frequencies.get(term) ?? 0) + 1);
+	}
+	const postings = new Map<string, number[]>();
+	for (let offset = 0; offset < eligible.length; offset++) {
+		const index = eligible[offset];
+		const terms = tokenSets[index];
+		// Qualifying sets share at least threshold * size terms in each set. Under
+		// the same token order their prefixes must intersect (Xiao et al., Lemma 3.1).
+		// Floor keeps the bound conservative at fractional and floating-point edges.
+		const length = terms.size - Math.floor(terms.size * threshold) + 1;
+		const prefix = [...terms].sort((a, b) => frequencies.get(a)! - frequencies.get(b)! || (a < b ? -1 : a > b ? 1 : 0)).slice(0, length);
+		if (offset >= scanned) {
+			const examined = new Set<number>();
+			let first = index;
+			for (const term of prefix) {
+				for (const previous of postings.get(term) ?? []) {
+					if (previous >= first) break;
+					if (examined.has(previous)) continue;
+					examined.add(previous);
+					if (meetsDescriptionThreshold(terms, tokenSets[previous], threshold)) first = previous;
+				}
+			}
+			if (first < index) related[index] = first;
+		}
+		for (const term of prefix) {
+			const previous = postings.get(term);
+			if (previous) previous.push(index);
+			else postings.set(term, [index]);
+		}
+	}
+	return related;
 }
 
 export function auditSkillDescriptions(
@@ -1175,9 +1252,11 @@ export function auditSkillDescriptions(
 ): SkillDescriptionAudit {
 	const maxChars = clamp(Math.trunc(options.maxChars ?? 600), 80, 10_000);
 	const minChars = clamp(Math.trunc(options.minChars ?? 24), 1, maxChars);
-	const duplicateThreshold = clamp(options.duplicateThreshold ?? 0.9, 0.7, 1);
+	const requestedThreshold = options.duplicateThreshold ?? 0.9;
+	const duplicateThreshold = clamp(Number.isNaN(requestedThreshold) ? 0.9 : requestedThreshold, 0.7, 1);
 	const issues: SkillDescriptionIssue[] = [];
 	const tokenSets = skills.map((skill) => new Set(tokenize(skill.description)));
+	const related = relatedDescriptionIndexes(tokenSets, duplicateThreshold);
 	const routingPattern = /\b(?:apply|load|trigger|use)\s+when\b|\bwhen\s+(?:handling|reviewing|working|you|your)\b|\bfor\s+(?:requests?|tasks?|workflows?|cases?|projects?)\b/i;
 	let estimatedReducibleChars = 0;
 	for (let index = 0; index < skills.length; index += 1) {
@@ -1192,16 +1271,14 @@ export function auditSkillDescriptions(
 		} else if (!routingPattern.test(clean)) {
 			issues.push({ name: skill.name, code: "missing_routing", descriptionChars: clean.length });
 		}
-		for (let previous = 0; previous < index; previous += 1) {
-			if (tokenSets[index].size < 5 || tokenSets[previous].size < 5) continue;
-			if (jaccard(tokenSets[index], tokenSets[previous]) < duplicateThreshold) continue;
+		const previous = related[index];
+		if (previous !== undefined) {
 			issues.push({
 				name: skill.name,
 				code: "duplicate_description",
 				descriptionChars: clean.length,
 				relatedSkill: skills[previous].name,
 			});
-			break;
 		}
 	}
 	const counts: Record<SkillDescriptionIssueCode, number> = {

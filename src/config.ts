@@ -312,40 +312,28 @@ export function getStatsPath(environment: NodeJS.ProcessEnv = process.env): stri
   return join(getStateDir(environment), "stats.json");
 }
 
-export function getArchiveDir(environment: NodeJS.ProcessEnv = process.env): string {
-  return join(getStateDir(environment), "output");
-}
-
 export function getProjectProfilePath(cwd: string = process.cwd()): string {
   return join(resolve(cwd), ".pi", "skill-optimizer", "profile.json");
 }
 
-export function getConfigPaths(cwd: string = process.cwd()): {
+export function getConfigPaths(projectDir: string | undefined): {
   global: string;
   project: string;
 } {
   return {
     global: getConfigPath(),
-    project: join(resolve(cwd), ".pi", "skill-optimizer", "config.json"),
+    project: projectDir ? join(resolve(projectDir), ".pi", "skill-optimizer", "config.json") : getConfigPath(),
   };
 }
 
-export function getProfilePaths(cwd: string = process.cwd()): {
+export function getProfilePaths(projectDir: string | undefined): {
   global: string;
   project: string;
 } {
   return {
     global: getGlobalProfilePath(),
-    project: getProjectProfilePath(cwd),
+    project: projectDir ? getProjectProfilePath(projectDir) : getGlobalProfilePath(),
   };
-}
-
-export function getUsageFilePath(_cwd: string = process.cwd()): string {
-  return getGlobalUsagePath();
-}
-
-export function getStatsFilePath(_cwd: string = process.cwd()): string {
-  return getStatsPath();
 }
 
 export function ensureGlobalConfigTemplate(
@@ -365,7 +353,7 @@ export function ensureGlobalConfigTemplate(
 }
 
 export function getConfig(
-  cwd: string,
+  cwd: string | undefined,
 ): RuntimeConfig;
 export function getConfig(
   environment?: NodeJS.ProcessEnv,
@@ -390,9 +378,7 @@ export function getConfig(
   );
 }
 
-export function getOutputConfig(configOrCwd: RuntimeConfig | string): OutputConfig {
-  const config =
-    typeof configOrCwd === "string" ? getConfig(configOrCwd) : configOrCwd;
+export function getOutputConfig(config: RuntimeConfig): OutputConfig {
   return {
     mode: config.outputMode,
     maxLines: config.outputMaxLines,
@@ -407,9 +393,7 @@ export function getOutputConfig(configOrCwd: RuntimeConfig | string): OutputConf
   };
 }
 
-export function getUsageConfig(configOrCwd: RuntimeConfig | string): UsageConfig {
-  const config =
-    typeof configOrCwd === "string" ? getConfig(configOrCwd) : configOrCwd;
+export function getUsageConfig(config: RuntimeConfig): UsageConfig {
   return {
     maxEntries: config.usageMaxEntries,
     staleDays: config.usageStaleDays,
@@ -421,15 +405,6 @@ export function isOptimizerDisabled(
   environment: NodeJS.ProcessEnv = process.env,
 ): boolean {
   return parseBoolean(environment.PI_SKILL_OPTIMIZER_DISABLE) === true;
-}
-
-export function isDisabled(_cwd: string = process.cwd()): boolean {
-  return isOptimizerDisabled();
-}
-
-export function getScopeProviders(cwd: string = process.cwd()): string[] | undefined {
-  const providers = getConfig(cwd).providers;
-  return providers.length > 0 ? providers : undefined;
 }
 
 export function isProviderEnabled(

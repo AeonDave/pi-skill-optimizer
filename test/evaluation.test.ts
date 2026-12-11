@@ -12,7 +12,7 @@ import {
 	parseStrictAllowedSelection,
 	type ArmEvaluationInput,
 	type EvaluationArm,
-} from "../src/evaluation.ts";
+} from "../scripts/lib/evaluation.ts";
 
 function skillXml(name: string, description = "", location = `C:/skills/${name}/SKILL.md`): string {
 	const descriptionLine = description ? `\n    <description>${description}</description>` : "";

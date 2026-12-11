@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { renderTagDirectory, type CatalogMetadata } from "../src/catalog.ts";
 import { DEFAULT_CONFIG } from "../src/config.js";
-import { optimizePayload } from "../src/optimize.js";
+import { optimizePayload, projectForcedPrompt } from "../src/optimize.js";
 import { hashSkill, normalizeProfile } from "../src/profile.js";
 import { inspectStableSkillCatalog } from "../src/skills.ts";
 
@@ -157,6 +157,34 @@ test("provider request forms receive the same AUTO contract", () => {
     assert.equal(result.selected.includes("incident-response"), true);
     assert.match(textOf(result.next), /skill-optimizer:auto:v2/);
   }
+});
+
+test("forced projection rewrites only the known system section in Pi provider envelopes", () => {
+  const section = "<skills>native catalog</skills>";
+  const optimized = "<skills>directory</skills>";
+  const user = { role: "user", content: section };
+  const tool = { name: "fixture", description: section };
+  const config = { abortSignal: new AbortController().signal };
+  const payloads = [
+    { system: [{ type: "text", text: section, cache_control: { type: "ephemeral" } }] },
+    { messages: [{ role: "system", content: section }, user] },
+    { input: [{ role: "developer", content: [{ type: "input_text", text: section }] }, user] },
+    { instructions: section, input: [user] },
+    { config: { ...config, systemInstruction: section }, contents: [{ role: "user", parts: [{ text: section }] }] },
+    { system_instruction: section, input: [{ type: "user_input", content: [{ type: "text", text: section }] }] },
+    { context: { messages: [{ role: "system", content: section }, user] } },
+  ];
+  for (const envelope of payloads) {
+    const payload = { ...envelope, tools: [tool] };
+    const next = projectForcedPrompt(payload, section, optimized) as typeof payload;
+    assert.notEqual(next, payload);
+    assert.equal(next.tools, payload.tools);
+    assert.equal(JSON.stringify(next).split(optimized).length, 2);
+    assert.equal(projectForcedPrompt(next, section, optimized), next);
+    if ("config" in next) assert.equal(next.config?.abortSignal, config.abortSignal);
+  }
+  const ambiguous = { instructions: section + section };
+  assert.equal(projectForcedPrompt(ambiguous, section, optimized), ambiguous);
 });
 
 test("OpenAI Responses optimizes a developer catalog inside input without touching cache metadata", () => {
@@ -366,6 +394,58 @@ function tagText(names: readonly string[], overrides: Record<string, unknown> = 
   );
   return { text: (result.next as { system: string }).system, result };
 }
+
+test("initialized catalog counts and name hints use the same skill exclusions", () => {
+  const visible = largeNames(60);
+  const excluded = ["internal-handbook", "internal-runbook", "hidden-helper"];
+  const names = [...visible, ...excluded];
+  const { profile } = tagCatalog(names);
+  const { text, result } = tagText(names, {
+    profile: { ...profile, critical: [excluded[0], visible[0]] },
+    alwaysSkills: [excluded[1], excluded[2], visible[1]],
+    recentSkills: [excluded[2], visible[2]],
+    excludeSkills: [" INTERNAL-* ", " Hidden-Helper "],
+  });
+  assert.equal(result.catalogOutcome.mode, "replaced");
+  assert.deepEqual(result.catalogNames, visible);
+  assert.match(text, /<skill_directory version="1" total="60" unclassified="0">/);
+  assert.match(text, /\narchitecture\t[^\n]*\t60\n/);
+  for (const name of excluded) assert.ok(!text.includes(name), name);
+  for (const name of visible.slice(0, 3)) assert.ok(text.includes(name), name);
+});
+
+test("excluding the whole catalog removes discovery while ordinary native fallbacks still apply", () => {
+  const names = ["internal-handbook", "hidden-helper"];
+  const { system, profile } = tagCatalog(names);
+  const payload = { system, messages: [{ role: "user", content: LONG_DESCRIPTION }] };
+  const skillSources = names.map((name) => ({ name, description: LONG_DESCRIPTION }));
+  for (const withCatalog of [false, true]) {
+    const config = {
+      ...DEFAULT_CONFIG,
+      skillSources,
+      excludeSkills: [" * "],
+      alwaysSkills: names,
+      recentSkills: names,
+      ...(withCatalog ? { profile } : {}),
+    };
+    const optimized = optimizePayload(payload, config);
+    assert.equal(optimized.catalogOutcome.mode, "replaced");
+    assert.deepEqual(optimized.catalogNames, []);
+    assert.deepEqual(optimized.selected, []);
+    for (const name of names) assert.ok(!optimized.next.system.includes(name), name);
+    assert.strictEqual(optimizePayload(optimized.next, config).next, optimized.next);
+
+    for (const fallback of [
+      { resolverAvailable: false, reason: "resolver-unavailable" },
+      { skillSources: skillSources.slice(0, 1), reason: "extension-catalog-unregistered" },
+      { skillSources: skillSources.map((skill) => ({ ...skill, description: "Different source." })), reason: "registry-mismatch" },
+    ]) {
+      const native = optimizePayload(payload, { ...config, ...fallback });
+      assert.deepEqual(native.catalogOutcome, { mode: "native", reason: fallback.reason });
+      assert.strictEqual(native.next, payload);
+    }
+  }
+});
 
 test("the small-catalog all-name guard flips exactly where its floor stops fitting", () => {
   const compare = (count: number) => {

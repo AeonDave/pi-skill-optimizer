@@ -6,7 +6,7 @@ import test from "node:test";
 
 import type { ExtensionAPI, ExtensionContext, Skill } from "@earendil-works/pi-coding-agent";
 import skillOptimizer from "../src/index.ts";
-import { getProfilePaths, getStatsFilePath, getUsageFilePath } from "../src/config.ts";
+import { getProfilePaths, getStatsPath, getGlobalUsagePath } from "../src/config.ts";
 import { hashSkill } from "../src/profile.ts";
 import { INIT_PROFILE_VERSION } from "../src/init-prompt.ts";
 
@@ -94,6 +94,7 @@ function createRuntime(options: RuntimeOptions = {}) {
 
 	const ctx = {
 		cwd,
+		isProjectTrusted: () => true,
 		model: { provider: "test", id: "test-model" },
 		sessionManager: { getBranch: () => entries },
 		getSystemPromptOptions: () => ({ skills: options.skills ?? [] }),
@@ -132,8 +133,9 @@ function createRuntime(options: RuntimeOptions = {}) {
 			skillOptimizer(api as unknown as ExtensionAPI);
 		},
 		async fire(name: string, event: unknown): Promise<unknown[]> {
+			const forwarded = name === "before_agent_start" ? { messageType: "user", ...event as object } : event;
 			const results: unknown[] = [];
-			for (const handler of handlers.get(name) ?? []) results.push(await handler(event, ctx));
+			for (const handler of handlers.get(name) ?? []) results.push(await handler(forwarded, ctx));
 			if (name === "before_agent_start") {
 				for (const handler of handlers.get("agent_start") ?? []) await handler({ type: "agent_start" }, ctx);
 			}
@@ -159,6 +161,24 @@ function createRuntime(options: RuntimeOptions = {}) {
 		},
 	};
 }
+
+test("the project configuration and profile follow Pi's current workspace trust", async () => {
+	const runtime = createRuntime();
+	try {
+		const dir = join(runtime.cwd, ".pi", "skill-optimizer");
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "config.json"), JSON.stringify({ outputMode: "extract" }));
+		writeFileSync(join(dir, "profile.json"), JSON.stringify({ critical: ["local-handbook"] }));
+		for (const trusted of [false, true, false]) {
+			runtime.ctx.isProjectTrusted = () => trusted;
+			await runtime.command();
+			const status = runtime.notifications.at(-1)!;
+			assert.match(status, trusted ? /output:\s+extract/ : /output:\s+smart/);
+			assert.equal(status.includes("local-handbook"), trusted);
+			assert.equal(status.includes(join(dir, "profile.json")), trusted);
+		}
+	} finally { runtime.dispose(); }
+});
 
 async function beforePrompt(runtime: ReturnType<typeof createRuntime>, prompt: string): Promise<void> {
 	await runtime.fire("before_agent_start", {
@@ -233,7 +253,7 @@ test("initial persona tool restrictions are not widened by optimizer helpers or 
 		initialTools: [
 			{ name: "read", description: "Read files.", exposure: "direct" },
 			{ name: "admin_console", description: "Manage administrator accounts.", exposure: "direct" },
-			{ name: "mcp__issues__find", description: "Find issue tracker tickets.", exposure: "deferred" },
+			{ name: "issue_tracker_find", description: "Find issue tracker tickets.", exposure: "deferred" },
 		],
 		initialActive: ["read", "admin_console"],
 	});
@@ -250,7 +270,7 @@ test("initial persona tool restrictions are not widened by optimizer helpers or 
 			activated: string[];
 		};
 		assert.deepEqual(page.activated, []);
-		assert.ok(!page.results.some(({ name }) => name === "mcp__issues__find"));
+		assert.ok(!page.results.some(({ name }) => name === "issue_tracker_find"));
 		assert.ok(!runtime.activeTools.has("optimizer_tool_search"));
 		assert.ok(!runtime.activeTools.has("skill_search"));
 		assert.ok(!runtime.activeTools.has("retrieve_output"));
@@ -308,7 +328,7 @@ test("external persona narrowing after optimizer planning resets its permission 
 			{ name: "read", description: "Read files.", exposure: "direct" },
 			{ name: "database_query", description: "Query PostgreSQL database migrations.", exposure: "direct" },
 			{ name: "browser_accessibility", description: "Run Playwright browser accessibility tests.", exposure: "direct" },
-			{ name: "mcp__issues__find", description: "Find issue tracker tickets.", exposure: "deferred" },
+			{ name: "issue_tracker_find", description: "Find issue tracker tickets.", exposure: "deferred" },
 		],
 		initialActive: ["read", "database_query", "browser_accessibility"],
 	});
@@ -327,7 +347,7 @@ test("external persona narrowing after optimizer planning resets its permission 
 			activated: string[];
 		};
 		assert.deepEqual(page.activated, []);
-		assert.ok(!runtime.activeTools.has("mcp__issues__find"));
+		assert.ok(!runtime.activeTools.has("issue_tracker_find"));
 		assert.ok(!runtime.activeTools.has("browser_accessibility"));
 		assert.ok(!runtime.activeTools.has("optimizer_tool_search"));
 	} finally {
@@ -345,7 +365,7 @@ test("history artifact handles stay retrievable across repeated contexts at the 
 				{ role: "toolResult", toolCallId: `duplicate-${index}`, content: [{ type: "text", text }] },
 			];
 		}).flat();
-		const firstOutput = await runtime.fire("context", { messages: firstMessages });
+		const firstOutput = await runtime.fire("context_with_system", { messages: firstMessages });
 		const firstView = (firstOutput[0] as { messages: Array<{ content: unknown }> }).messages;
 		const firstText = (firstMessages[0] as { content: Array<{ text: string }> }).content[0]!.text;
 		const reference = (firstView[1]?.content as Array<{ text: string }>)[0]?.text ?? "";
@@ -357,7 +377,7 @@ test("history artifact handles stay retrievable across repeated contexts at the 
 			{ role: "toolResult", toolCallId: "overflow-first", content: [{ type: "text", text: overflowText }] },
 			{ role: "toolResult", toolCallId: "overflow-duplicate", content: [{ type: "text", text: overflowText }] },
 		];
-		const repeatedOutput = await runtime.fire("context", { messages: [...firstView, ...overflowPair] });
+		const repeatedOutput = await runtime.fire("context_with_system", { messages: [...firstView, ...overflowPair] });
 		assert.deepEqual(repeatedOutput, [undefined], "a 129th artifact must remain literal at the session cap");
 
 		const recovered = await executeTool(runtime, "retrieve_output", { id: handle });
@@ -392,6 +412,38 @@ test("nested Pi codemode tool results remain exact and do not accrue output savi
 		});
 		assert.deepEqual(results, [undefined], "nested programmatic result must not be rewritten");
 		assert.equal(runtime.statuses.at(-1), statusBefore, "nested output must not increase reported savings");
+	} finally {
+		runtime.dispose();
+	}
+});
+
+test("output recovery keeps Pi structured results and respects native truncation and resolver revocation", async () => {
+	const runtime = createRuntime({ config: {
+		outputMode: "smart", outputMaxLines: 1, outputMaxBytes: 128,
+		outputMinSavingsBytes: 1, outputMinSavingsRatio: 0,
+	} });
+	try {
+		const text = Array.from({ length: 400 }, (_, index) => `ordinary source row ${index}`).join("\r");
+		const event = {
+			toolName: "report", toolCallId: "report-1", input: {}, isError: false,
+			content: [{ type: "text", text }], structuredContent: { count: 400 },
+		};
+		const [changed] = await runtime.fire("tool_result", event);
+		const reduction = changed as { content: Array<{ text: string }>; structuredContent: unknown };
+		assert.strictEqual(reduction.structuredContent, event.structuredContent);
+		const id = reduction.content[0]?.text.match(/full=(sko:[A-Za-z0-9_-]{43})/)?.[1];
+		assert.ok(id);
+		const recovered = await executeTool(runtime, "retrieve_output", { id, lineCount: 400 });
+		assert.equal((recovered as { content: Array<{ text: string }> }).content[0]?.text, text);
+		assert.deepEqual(await runtime.fire("tool_result", { ...event, details: { fullOutputPath: "native.log" } }), [undefined]);
+		assert.deepEqual(await runtime.fire("tool_result", { ...event, details: { truncation: { truncated: true } } }), [undefined]);
+
+		const result = { role: "toolResult", ...event };
+		const recovery = { ...result, toolName: "retrieve_output" };
+		assert.deepEqual(await runtime.fire("context_with_system", { messages: [result, recovery] }), [undefined]);
+		runtime.activeTools.delete("retrieve_output");
+		assert.deepEqual(await runtime.fire("tool_result", event), [undefined]);
+		assert.deepEqual(await runtime.fire("context_with_system", { messages: [result, result] }), [undefined]);
 	} finally {
 		runtime.dispose();
 	}
@@ -513,6 +565,31 @@ test(`output extraction releases on ${cancellation} and ignores a late provider 
 });
 }
 
+test("revoked workspace trust stops extraction before another output block goes to a project-selected model", async () => {
+	const runtime = createRuntime();
+	try {
+		const dir = join(runtime.cwd, ".pi", "skill-optimizer");
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "config.json"), JSON.stringify({ outputMode: "extract", outputModel: "test/extract",
+			outputExtractMinBytes: 1, outputMaxLines: 1, outputMaxBytes: 256 }));
+		let calls = 0;
+		Object.assign(runtime.ctx, { modelRegistry: {
+			find: () => ({}),
+			async complete() {
+				calls++;
+				runtime.ctx.isProjectTrusted = () => false;
+				return { content: [{ type: "text", text: "ordinary output" }] };
+			},
+		} });
+		await beforePrompt(runtime, "Read the report.");
+		const block = { type: "text", text: "ordinary output\n".repeat(100) };
+		const result = await runtime.fire("tool_result", { toolName: "read", toolCallId: "multi",
+			input: {}, isError: false, content: [block, block] });
+		assert.equal(calls, 1);
+		assert.deepEqual(result, [undefined]);
+	} finally { runtime.dispose(); }
+});
+
 test("unchanged tool results do not create a zero-delta statistics file", async () => {
 	const runtime = createRuntime();
 	try {
@@ -522,7 +599,7 @@ test("unchanged tool results do not create a zero-delta statistics file", async 
 			content: [{ type: "text", text: "a small unchanged result" }],
 		});
 		await runtime.fire("session_shutdown", {});
-		assert.equal(existsSync(getStatsFilePath(runtime.cwd)), false);
+		assert.equal(existsSync(getStatsPath()), false);
 	} finally {
 		runtime.dispose();
 	}
@@ -534,8 +611,8 @@ test("inactive deferred tools stay deferred until search and remain active after
 		initialTools: [
 			{ name: "read", description: "Read files.", exposure: "direct" },
 			{ name: "tool_search", description: "Pi built-in tool search." },
-			{ name: "mcp__issues__find", description: "Find issue tracker tickets.", exposure: "deferred" },
-			{ name: "mcp__issues__update", description: "Update issue tracker tickets.", exposure: "codemode" },
+			{ name: "issue_tracker_find", description: "Find issue tracker tickets.", exposure: "deferred" },
+			{ name: "issue_tracker_update", description: "Update issue tracker tickets.", exposure: "codemode" },
 			{ name: "host_disabled", description: "Find issue tracker tickets.", exposure: "direct" },
 			{ name: "host_hidden", description: "Find issue tracker tickets.", exposure: "hidden" },
 		],
@@ -551,8 +628,8 @@ test("inactive deferred tools stay deferred until search and remain active after
 			activated: string[];
 		};
 		assert.deepEqual(unrelatedPage.activated, [], "fallback results must not activate unrelated deferred tools");
-		assert.ok(!runtime.activeTools.has("mcp__issues__find"));
-		assert.ok(!runtime.activeTools.has("mcp__issues__update"));
+		assert.ok(!runtime.activeTools.has("issue_tracker_find"));
+		assert.ok(!runtime.activeTools.has("issue_tracker_update"));
 
 		const first = await executeTool(runtime, "optimizer_tool_search", { query: "issue tracker tickets", pageSize: 1 });
 		const firstPage = JSON.parse((first as { content: Array<{ text: string }> }).content[0].text) as {
@@ -576,27 +653,27 @@ test("inactive deferred tools stay deferred until search and remain active after
 		assert.equal(secondPage.results.length, 1);
 		assert.notEqual(secondPage.results[0].name, firstPage.results[0].name);
 		assert.deepEqual(secondPage.activated, [secondPage.results[0].name]);
-		for (const name of ["mcp__issues__find", "mcp__issues__update"]) {
+		for (const name of ["issue_tracker_find", "issue_tracker_update"]) {
 			assert.ok(runtime.activeTools.has(name), `${name} was not activated by optimizer_tool_search`);
 		}
 
 		await beforePrompt(runtime, "Review the issue tracker tickets.");
-		for (const name of ["mcp__issues__find", "mcp__issues__update"]) {
+		for (const name of ["issue_tracker_find", "issue_tracker_update"]) {
 			assert.ok(runtime.activeTools.has(name), `${name} was not retained after replanning`);
 		}
 		assert.ok(!runtime.activeTools.has("host_disabled"));
 		assert.ok(!runtime.activeTools.has("host_hidden"));
-		runtime.setHostToolExposure("mcp__issues__find", "hidden");
+		runtime.setHostToolExposure("issue_tracker_find", "hidden");
 		await assert.rejects(executeTool(runtime, "optimizer_tool_search", {
 			query: "issue tracker tickets", cursor: firstPage.nextCursor, pageSize: 1,
 		}), /Invalid tool discovery cursor/);
 		await beforePrompt(runtime, "Find issue tracker tickets.");
-		assert.ok(!runtime.activeTools.has("mcp__issues__find"), "withdrawn tool was reactivated");
+		assert.ok(!runtime.activeTools.has("issue_tracker_find"), "withdrawn tool was reactivated");
 		const afterWithdrawal = await executeTool(runtime, "optimizer_tool_search", { query: "issue tracker tickets" });
 		const afterWithdrawalPage = JSON.parse((afterWithdrawal as { content: Array<{ text: string }> }).content[0].text) as {
 			results: Array<{ name: string }>;
 		};
-		assert.ok(!afterWithdrawalPage.results.some((tool) => tool.name === "mcp__issues__find"));
+		assert.ok(!afterWithdrawalPage.results.some((tool) => tool.name === "issue_tracker_find"));
 	} finally {
 		runtime.dispose();
 	}
@@ -604,11 +681,11 @@ test("inactive deferred tools stay deferred until search and remain active after
 
 test("configured alwaysTools activates inactive searchable tools within host selection", async () => {
 	const runtime = createRuntime({
-		config: { alwaysTools: ["mcp__issues__find", "mcp__issues__update", "host_disabled", "host_hidden"] },
+		config: { alwaysTools: ["issue_tracker_find", "issue_tracker_update", "host_disabled", "host_hidden"] },
 		initialTools: [
 			{ name: "read", description: "Read files.", exposure: "direct" },
-			{ name: "mcp__issues__find", description: "Find issue tracker tickets.", exposure: "deferred" },
-			{ name: "mcp__issues__update", description: "Update issue tracker tickets.", exposure: "codemode" },
+			{ name: "issue_tracker_find", description: "Find issue tracker tickets.", exposure: "deferred" },
+			{ name: "issue_tracker_update", description: "Update issue tracker tickets.", exposure: "codemode" },
 			{ name: "host_disabled", description: "Host-disabled direct tool.", exposure: "direct" },
 			{ name: "host_hidden", description: "Find private issue tracker tickets.", exposure: "hidden" },
 		],
@@ -616,10 +693,37 @@ test("configured alwaysTools activates inactive searchable tools within host sel
 	});
 	try {
 		await beforePrompt(runtime, "Unrelated prompt with no tool match.");
-		assert.ok(runtime.activeTools.has("mcp__issues__find"), "configured deferred tool was not activated");
-		assert.ok(runtime.activeTools.has("mcp__issues__update"), "configured codemode tool was not activated");
+		assert.ok(runtime.activeTools.has("issue_tracker_find"), "configured deferred tool was not activated");
+		assert.ok(runtime.activeTools.has("issue_tracker_update"), "configured codemode tool was not activated");
 		assert.ok(!runtime.activeTools.has("host_disabled"), "configured inactive direct tool must respect host selection");
 		assert.ok(!runtime.activeTools.has("host_hidden"), "configured hidden tool must remain excluded");
+	} finally {
+		runtime.dispose();
+	}
+});
+
+test("optimizer leaves the MCP declaration boundary to Pi and preserves active codemode call targets", async () => {
+	const runtime = createRuntime({
+		config: { toolPrefetchMax: 1, alwaysTools: ["mcp__documents__bad_schema"] },
+		initialTools: [
+			{ name: "codemode", description: "Run JavaScript that calls tools" },
+			{ name: "catalog_report", description: "List catalog report entries" },
+			{ name: "tickets_find", description: "Find issue tracker tickets" },
+			{ name: "mcp__documents__bad_schema", description: "Find issue tracker tickets", exposure: "deferred" },
+		],
+		initialActive: ["codemode", "catalog_report", "tickets_find"],
+	});
+	try {
+		await beforePrompt(runtime, "Find issue tracker tickets.");
+		assert.ok(runtime.activeTools.has("codemode"));
+		assert.ok(runtime.activeTools.has("catalog_report"));
+		const result = await executeTool(runtime, "optimizer_tool_search", { query: "Find issue tracker tickets" });
+		const page = JSON.parse((result as { content: Array<{ text: string }> }).content[0]!.text) as { results: Array<{ name: string }> };
+		assert.ok(!page.results.some(({ name }) => name === "mcp__documents__bad_schema"));
+		runtime.activeTools.delete("codemode");
+		await beforePrompt(runtime, "Find issue tracker tickets.");
+		assert.ok(!runtime.activeTools.has("codemode"));
+		assert.ok(!runtime.activeTools.has("mcp__documents__bad_schema"));
 	} finally {
 		runtime.dispose();
 	}
@@ -661,16 +765,16 @@ test("tools activated by Pi's built-in search survive later optimizer replanning
 		initialTools: [
 			{ name: "read", description: "Read files.", exposure: "direct" },
 			{ name: "database_query", description: "Query PostgreSQL database migrations.", exposure: "direct" },
-			{ name: "mcp__issues__find", description: "Find issue tracker tickets.", exposure: "deferred" },
+			{ name: "issue_tracker_find", description: "Find issue tracker tickets.", exposure: "deferred" },
 		],
 		initialActive: ["read", "database_query"],
 	});
 	try {
 		await beforePrompt(runtime, "Review PostgreSQL database migrations.");
-		assert.ok(!runtime.activeTools.has("mcp__issues__find"));
-		runtime.activeTools.add("mcp__issues__find");
+		assert.ok(!runtime.activeTools.has("issue_tracker_find"));
+		runtime.activeTools.add("issue_tracker_find");
 		await beforePrompt(runtime, "Review PostgreSQL database migrations.");
-		assert.ok(runtime.activeTools.has("mcp__issues__find"), "Pi-activated tool was discarded by optimizer replanning");
+		assert.ok(runtime.activeTools.has("issue_tracker_find"), "Pi-activated tool was discarded by optimizer replanning");
 	} finally {
 		runtime.dispose();
 	}
@@ -908,7 +1012,7 @@ test("status refresh preserves pending skill usage when the usage flush is tempo
 		writeFileSync(skill.filePath, "# TypeScript guidance");
 		await runtime.fire("before_agent_start", { prompt: "Review TypeScript.", systemPromptOptions: { sections: {}, skills: [skill] } });
 		await executeTool(runtime, "skill_search", { action: "load", name: skill.name });
-		writeFileSync(`${getUsageFilePath(runtime.cwd)}.lock`, `${process.pid}:${Date.now()}:testlock`);
+		writeFileSync(`${getGlobalUsagePath()}.lock`, `${process.pid}:${Date.now()}:testlock`);
 		await runtime.command();
 		assert.ok(runtime.notifications.some((text) => text.includes("usage flush failed")));
 		assert.ok(runtime.notifications.at(-1)?.includes("usage prior:    typescript"), "pending usage must survive the profile refresh");
@@ -1044,15 +1148,15 @@ test("status reports the guard reason when the native catalog is kept", async ()
 	} finally { runtime.dispose(); }
 });
 
-test("the payload pass upgrades a native section pass to replaced when a forced prompt discarded the rewrite", async () => {
+test("a forced standalone catalog is reported as replaced only once its prepared bytes reach the provider", async () => {
 	const skill = { ...modelSkill(), description: "Review independently testable application boundaries. ".repeat(100) };
 	const runtime = createRuntime({ skills: [skill] });
 	try {
 		writeTagCatalogProfile(runtime, skill);
-		await runtime.fire("before_agent_start", { prompt: "Review", systemPromptOptions: { sections: {}, skills: [skill] } });
+		await runtime.fire("before_agent_start", { prompt: "Review", systemPromptOptions: { sections: {}, skills: [skill], forceSystemPrompt: nativeCatalogBlock(skill) } });
 		await runtime.fire("context_with_system", { messages: [{ role: "user", content: "Review the change." }] });
 		await runtime.command();
-		assert.ok(lastStatus(runtime).includes("last catalog:   native kept (no-native-catalog)"), lastStatus(runtime));
+		assert.ok(lastStatus(runtime).includes("last catalog:   native kept (forced-projection-unconfirmed)"), lastStatus(runtime));
 		const payload = { system: nativeCatalogBlock(skill), messages: [{ role: "user", content: "Review the change." }] };
 		const results = await runtime.fire("before_provider_request", { payload }) as Array<{ system?: string } | undefined>;
 		// The substitution artifact depends on catalog size (one skill keeps the all-name index),
@@ -1061,6 +1165,32 @@ test("the payload pass upgrades a native section pass to replaced when a forced 
 		assert.ok(runtime.statuses.at(-1)?.includes("catalog replaced"), String(runtime.statuses.at(-1)));
 		await runtime.command();
 		assert.ok(lastStatus(runtime).includes("last catalog:   replaced"), lastStatus(runtime));
+	} finally { runtime.dispose(); }
+});
+
+test("forced projection rechecks workspace trust and resolver ownership immediately before delivery", async () => {
+	const skill = { ...modelSkill(), description: "Review independently testable application boundaries. ".repeat(100) };
+	const runtime = createRuntime({ skills: [skill] });
+	try {
+		const native = nativeCatalogBlock(skill);
+		const path = getProfilePaths(runtime.cwd).project;
+		mkdirSync(join(runtime.cwd, ".pi", "skill-optimizer"), { recursive: true });
+		writeFileSync(path, JSON.stringify({ critical: [skill.name], catalog: { version: 1, cards: {
+			[skill.name]: { summary: "Review interfaces.", tags: ["architecture"], sourceHash: hashSkill(skill.name, skill.description) },
+		} } }));
+		for (const change of ["trust", "resolver", "custom", "unchanged"]) {
+			runtime.ctx.isProjectTrusted = () => true;
+			runtime.activeTools.add("skill_search");
+			const options = { sections: {} as Record<string, string>, skills: [skill], forceSystemPrompt: native };
+			await runtime.fire("before_agent_start", { prompt: "Review", systemPromptOptions: options });
+			await runtime.fire("context_with_system", { messages: [{ role: "user", content: "Review" }] });
+			if (change === "trust") runtime.ctx.isProjectTrusted = () => false;
+			if (change === "resolver") runtime.activeTools.delete("skill_search");
+			if (change === "custom") options.sections.skills = "selected worker instructions";
+			const [next] = await runtime.fire("before_provider_request", { payload: { system: native } }) as Array<{ system: string } | undefined>;
+			if (change === "unchanged") assert.match(next?.system ?? "", /Configured\/universal skill names/);
+			else assert.equal(next, undefined, change);
+		}
 	} finally { runtime.dispose(); }
 });
 
@@ -1115,7 +1245,7 @@ test("recently loaded hints are session-frozen and never outrank the directory",
 			tags: ["architecture"],
 			sourceHash: hashSkill(skill.name, skill.description),
 		}])) } }));
-		const usagePath = getUsageFilePath(runtime.cwd);
+		const usagePath = getGlobalUsagePath();
 		const usage = { version: 1, updatedAt: new Date().toISOString(), skills: {
 			[names[0]]: { count: 5, lastUsed: Date.now() },
 			[names[1]]: { count: 3, lastUsed: Date.now() },
@@ -1146,5 +1276,62 @@ test("recently loaded hints are session-frozen and never outrank the directory",
 		assert.ok(third.includes(`"${names[4]}"`), "the new session's capture follows current usage evidence");
 		assert.equal(third.replace(/\nRecently loaded here[^\n]*/, ""), first.replace(/\nRecently loaded here[^\n]*/, ""),
 			"only the hint line differs: the directory bytes are unchanged");
+	} finally { runtime.dispose(); }
+});
+
+test("initialized discovery filters configured patterns before browsing and freezing usage hints", async () => {
+	const hidden = Array.from({ length: 8 }, (_, index) => modelSkill(`internal-handbook-${index}`));
+	const exact = { ...modelSkill("obsolete-handbook"), description: "Find the obsolete handbook." };
+	const visible = Array.from({ length: 12 }, (_, index) => modelSkill(`public-engineering-handbook-with-distinct-name-${index}`));
+	const visibleNames = new Set(visible.map(({ name }) => name));
+	const skills = [...hidden, exact, ...visible];
+	const runtime = createRuntime({ skills, config: { excludeSkills: [" INTERNAL-* ", " OBSOLETE-HANDBOOK "] } });
+	try {
+		const requested = hidden[0]!;
+		requested.filePath = join(runtime.cwd, "SKILL.md");
+		requested.baseDir = runtime.cwd;
+		writeFileSync(requested.filePath, "Exact handbook instructions.");
+		writeFileSync(getProfilePaths(runtime.cwd).global, JSON.stringify({ catalog: { version: 1, cards: Object.fromEntries(skills.map((skill) => [skill.name, {
+			summary: skill.description, tags: ["architecture"], sourceHash: hashSkill(skill.name, skill.description),
+		}])) } }));
+		const now = Date.now();
+		writeFileSync(getGlobalUsagePath(), JSON.stringify({ version: 1, updatedAt: new Date(now).toISOString(), skills: Object.fromEntries(
+			[...hidden, exact, visible[0]!].map((skill, index) => [skill.name, { count: 100 - index * 10, lastUsed: now }]),
+		) }));
+		const start = { prompt: "Review TypeScript.", systemPromptOptions: { sections: {}, skills } };
+		const messages = [{ role: "system", content: [], sections: { skills: nativeCatalogBlocks(skills) } }];
+		await runtime.fire("before_agent_start", start);
+		const section = skillSection(await runtime.fire("context_with_system", { messages }));
+		const search = async (filters: Record<string, unknown>) => {
+			const result = await executeTool(runtime, "skill_search", { action: "search", ...filters }) as { content: Array<{ text: string }> };
+			return JSON.parse(result.content[0]!.text) as { total: number; items: Array<{ name: string }>; rest?: string[] };
+		};
+		for (const filters of [{}, { tags: ["architecture"] }, { tags: ["architecture"], query: requested.name }]) {
+			const page = await search(filters);
+			assert.equal(page.total, visible.length);
+			assert.ok(page.items.length > 0);
+			assert.ok([...page.items.map(({ name }) => name), ...(page.rest ?? [])].every((name) => visibleNames.has(name)));
+		}
+		assert.equal((await search({ query: "obsolete" })).total, 0);
+		assert.match(section, /<skill_directory version="1" total="12"/);
+		assert.ok(section.includes(`Recently loaded here (usage metadata, not a recommendation): ["${visible[0]!.name}"]`));
+		assert.doesNotMatch(section, /internal-handbook|obsolete-handbook/);
+
+		runtime.writeConfig({ excludeSkills: ["*"] });
+		await runtime.fire("session_start", {});
+		await runtime.fire("before_agent_start", start);
+		assert.equal((await search({})).total, 0);
+		assert.equal((await search({ tags: ["architecture"], query: "TypeScript" })).total, 0);
+		const emptySection = skillSection(await runtime.fire("context_with_system", { messages }));
+		assert.match(emptySection, /skill-optimizer:/);
+		assert.doesNotMatch(emptySection, /internal-handbook|obsolete-handbook|public-engineering-handbook|Recently loaded here/);
+		const forced = messages[0]!.sections.skills;
+		await runtime.fire("before_agent_start", { ...start, systemPromptOptions: { ...start.systemPromptOptions, forceSystemPrompt: forced } });
+		await runtime.fire("context_with_system", { messages });
+		const [projected] = await runtime.fire("before_provider_request", { payload: { system: forced } }) as Array<{ system: string } | undefined>;
+		assert.equal(projected?.system, emptySection);
+		const loaded = await executeTool(runtime, "skill_search", { action: "load", name: requested.name }) as { content: Array<{ text: string }> };
+		assert.equal(loaded.content[0]!.text, "Exact handbook instructions.");
+		await assert.rejects(executeTool(runtime, "skill_search", { action: "load", name: requested.name.toUpperCase() }), /Unknown skill name/);
 	} finally { runtime.dispose(); }
 });

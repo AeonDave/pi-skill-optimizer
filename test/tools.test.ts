@@ -39,6 +39,29 @@ test("catalog supports nested OpenAI definitions and reports malformed entries",
 	assert.deepEqual(catalog.candidateNames, ["asset_lookup"]);
 });
 
+test("an article never activates an unrelated tool, and an exact identifier still matches", () => {
+	const catalog = buildToolDiscoveryCatalog([
+		{ name: "warehouse_scan", description: "Convert an inventory from a printed manifest to a barcode ledger." },
+		{ name: "manifest_lookup", input_schema: { properties: { id: { description: "An invoice identifier." } } } },
+	]);
+	const query = "Bake an almond cake";
+	const page = searchToolDiscoveryCatalog(catalog, query);
+	assert.equal(page.confidence, "none");
+	assert.equal(page.failOpen, true);
+	assert.ok(page.results.every(({ score, matchedTerms }) => score === 0 && matchedTerms.length === 0));
+	assert.equal(planToolActivation(catalog, query, { topK: 1 }).reason, "no-match");
+
+	const identifiers = buildToolDiscoveryCatalog([
+		{ name: "an", description: "Summarize attendance numbers." },
+		{ name: "an_report", description: "Generate a table of attendance." },
+	]);
+	for (const name of ["an", "an_report"]) {
+		const exact = searchToolDiscoveryCatalog(identifiers, name);
+		assert.equal(exact.confidence, "high");
+		assert.equal(exact.results[0]?.name, name);
+	}
+});
+
 test("BM25F uses bounded direct schema names, descriptions, and enums", () => {
 	const catalog = buildToolDiscoveryCatalog([
 		{

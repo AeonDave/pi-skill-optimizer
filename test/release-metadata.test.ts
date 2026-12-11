@@ -40,26 +40,18 @@ test("runtime floors and tested Pi version match installation docs and CI", () =
 	const configuration = readFileSync(new URL("docs/CONFIGURATION.md", root), "utf8");
 	const ci = readFileSync(new URL(".github/workflows/ci.yml", root), "utf8");
 	const nodeFloor = pkg.engines.node.replace(/^>=/, "");
-	// Host peers are wildcard by Pi's packaging contract. The supported floor can
-	// remain below the current Pi version used for development and host tests.
 	const piFloor = readme.match(/Requires \*\*Pi (\d+\.\d+\.\d+)\+\*\*/)?.[1];
 	assert.ok(piFloor, "README must state the supported Pi floor");
 	assert.ok(agents.includes(`Runtime floor: Pi ${piFloor}`));
-	const testedPi = pkg.devDependencies["@earendil-works/pi-coding-agent"].replace(/^\^/, "");
+	const testedPi = pkg.devDependencies["@earendil-works/pi-coding-agent"];
 	assert.ok(agents.includes(`currently target Pi ${testedPi}`));
 	assert.ok(configuration.includes(`integration tests target Pi ${testedPi}`));
-	const compareVersions = (left: string, right: string): number => {
-		const a = left.split(".").map(Number);
-		const b = right.split(".").map(Number);
-		for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] - b[i];
-		return 0;
-	};
-	assert.ok(compareVersions(testedPi, piFloor) >= 0, "tested Pi version must meet the supported floor");
+	assert.equal(testedPi, piFloor, "qualify the documented host with exact development pins");
 	assert.ok(readme.includes(`Node.js ${nodeFloor.replace(/\.0$/, "")}+`));
 	assert.ok(ci.includes(`"${nodeFloor}"`), "CI must validate the exact minimum Node version");
 	for (const name of ["@earendil-works/pi-ai", "@earendil-works/pi-coding-agent", "@earendil-works/pi-tui"]) {
 		assert.equal(pkg.peerDependencies[name], "*");
-		assert.equal(pkg.devDependencies[name], `^${testedPi}`);
+		assert.equal(pkg.devDependencies[name], testedPi);
 	}
 	assert.equal(pkg.devDependencies["@types/node"].match(/\d+/)?.[0], nodeFloor.split(".")[0]);
 });

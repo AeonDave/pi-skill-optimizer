@@ -205,10 +205,6 @@ function clean(text: string): string {
 	return text.replace(/\s+/gu, " ").trim();
 }
 
-function validUnicode(text: string): boolean {
-	return !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(text);
-}
-
 /**
  * A malformed source is quarantined, not fatal: one unusable entry must not
  * disable discovery (or the whole optimizer) for every other skill.
@@ -216,7 +212,7 @@ function validUnicode(text: string): boolean {
 function sourceProblem(name: unknown, description: unknown): string | undefined {
 	if (typeof name !== "string" || !name.trim() || name !== name.trim()) return "Skill source requires an exact non-empty name";
 	if (typeof description !== "string") return "Skill source requires a description string";
-	if (!validUnicode(name) || !validUnicode(description)) return "Skill source text must be well-formed UTF-16";
+	if (!name.isWellFormed() || !description.isWellFormed()) return "Skill source text must be well-formed UTF-16";
 	return undefined;
 }
 
@@ -234,11 +230,11 @@ export function normalizeCatalogMetadata(value: unknown): CatalogMetadata | unde
 	const cards: Record<string, CatalogCard> = {};
 	for (const name of Object.keys(rawCards).sort(compare)) {
 		const raw = own(rawCards, name);
-		if (!name || name !== name.trim() || !validUnicode(name) || !record(raw)) continue;
+		if (!name || name !== name.trim() || !name.isWellFormed() || !record(raw)) continue;
 		const rawSummary = own(raw, "summary");
 		const rawTags = own(raw, "tags");
 		const sourceHash = own(raw, "sourceHash");
-		if (typeof rawSummary !== "string" || !validUnicode(rawSummary)) continue;
+		if (typeof rawSummary !== "string" || !rawSummary.isWellFormed()) continue;
 		const summary = clean(rawSummary);
 		// One distinguishing sentence is a generation-quality instruction. Punctuation
 		// cannot validate that requirement without rejecting valid abbreviations.

@@ -1,6 +1,6 @@
 /** Pure evaluation helpers for paired baseline/auto skill-catalog corpora. */
 
-import { parseSkills, type Skill } from "./skills.ts";
+import { parseSkills, type Skill } from "../../src/skills.ts";
 
 export type EvaluationArm = "baseline" | "auto";
 export type SkillExposure = "full" | "intent" | "name-only" | "missing";

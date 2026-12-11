@@ -1,5 +1,6 @@
 import {
   AUTO_MARKER,
+  createSkillExclusionMatcher,
   planSkillPrefetch,
   inspectStableSkillCatalog,
   renderStableSkillCatalog,
@@ -61,6 +62,7 @@ export interface OptimizeBudget extends SkillCatalogBudget {
 export type CatalogFallbackReason =
   | "no-catalog-profile"
   | "no-native-catalog"
+  | "forced-projection-unconfirmed"
   | "resolver-unavailable"
   | "extension-catalog-unregistered"
   | "registry-mismatch"
@@ -199,6 +201,7 @@ function replaceTextBlocks(
 function replaceMessageContent(
   messages: unknown,
   transform: (text: string) => string,
+  declarations: boolean,
 ): unknown {
   if (!Array.isArray(messages)) return messages;
   let changed = false;
@@ -209,17 +212,11 @@ function replaceMessageContent(
     let nextMessage: MessageLike = message;
     const content = replaceTextBlocks(message.content, transform);
     if (content !== message.content) nextMessage = { ...nextMessage, content };
-    if (message.role === "system" && isRecord(message.sections)) {
-      let sectionsChanged = false;
-      const sections = Object.fromEntries(Object.entries(message.sections).map(([name, value]) => {
-        if (typeof value !== "string") return [name, value];
-        const text = transform(value);
-        if (text !== value) sectionsChanged = true;
-        return [name, text];
-      }));
-      if (sectionsChanged) nextMessage = { ...nextMessage, sections };
+    if (message.role === "system" && isRecord(message.sections) && typeof message.sections.skills === "string") {
+      const skills = transform(message.sections.skills);
+      if (skills !== message.sections.skills) nextMessage = { ...nextMessage, sections: { ...message.sections, skills } };
     }
-    if (message.role === "system" && Array.isArray(message.toolsAdded)) {
+    if (declarations && message.role === "system" && Array.isArray(message.toolsAdded)) {
       const toolsAdded = replaceToolDescriptions(message.toolsAdded, transform);
       if (toolsAdded !== message.toolsAdded) nextMessage = { ...nextMessage, toolsAdded };
     }
@@ -233,9 +230,10 @@ function replaceMessageContent(
 function replaceTranscriptContext(
   value: unknown,
   transform: (text: string) => string,
+  declarations: boolean,
 ): unknown {
   if (!isRecord(value)) return value;
-  const messages = replaceMessageContent(value.messages, transform);
+  const messages = replaceMessageContent(value.messages, transform, declarations);
   return messages === value.messages ? value : { ...value, messages };
 }
 
@@ -282,6 +280,58 @@ function replaceSystemInstruction(
   const parts = replaceTextBlocks(value.parts, transform);
   if (parts === value.parts) return value;
   return { ...value, parts };
+}
+
+function mapSystemText(source: PayloadLike, transform: (text: string) => string, declarations: boolean): PayloadLike {
+  let next: PayloadLike = source;
+
+  const system = replaceTextBlocks(source.system, transform);
+  if (system !== source.system) next = { ...next, system };
+
+  const systemInstruction = replaceSystemInstruction(
+    source.systemInstruction,
+    transform,
+  );
+  if (systemInstruction !== source.systemInstruction) {
+    next = { ...next, systemInstruction };
+  }
+  // Pi's Google SDK adapters pass config.systemInstruction to onPayload.
+  if (isRecord(source.config)) {
+    const instruction = replaceSystemInstruction(source.config.systemInstruction, transform);
+    if (instruction !== source.config.systemInstruction) next = { ...next, config: { ...source.config, systemInstruction: instruction } };
+  }
+  if (typeof source.system_instruction === "string") {
+    const instruction = transform(source.system_instruction);
+    if (instruction !== source.system_instruction) next = { ...next, system_instruction: instruction };
+  }
+
+  if (typeof source.instructions === "string") {
+    const instructions = transform(source.instructions);
+    if (instructions !== source.instructions) next = { ...next, instructions };
+  }
+
+  const messages = replaceMessageContent(source.messages, transform, declarations);
+  if (messages !== source.messages) next = { ...next, messages };
+
+  const input = replaceMessageContent(source.input, transform, declarations);
+  if (input !== source.input) next = { ...next, input };
+
+  const context = replaceTranscriptContext(source.context, transform, declarations);
+  if (context !== source.context) next = { ...next, context };
+
+  const tools = declarations ? replaceToolDescriptions(source.tools, transform) : source.tools;
+  if (tools !== source.tools) next = { ...next, tools };
+
+  return next;
+}
+
+/** Restore one prepared skill section in the provider's projection of a forced prompt. */
+export function projectForcedPrompt(payload: unknown, original: string, optimized: string): unknown {
+  if (!isRecord(payload) || original === optimized || !original) return payload;
+  return mapSystemText(payload, (text) => {
+    const start = text.indexOf(original);
+    return start < 0 || start !== text.lastIndexOf(original) ? text : text.slice(0, start) + optimized + text.slice(start + original.length);
+  }, false);
 }
 
 function uniqueInOrder(values: Iterable<string>): string[] {
@@ -334,8 +384,6 @@ export function optimizePayload<T>(
     };
   }
 
-  const originalLength = serializedLength(payload);
-  const query = extractRequestQuery(normalizeRequest(payload));
   const source = payload as PayloadLike;
   const tagMetadata = config.profile?.catalog?.version === CATALOG_VERSION ? config.profile.catalog : undefined;
   const originalSkills = config.skillSources ? new Map(config.skillSources.map((skill) => [skill.name, skill])) : undefined;
@@ -359,13 +407,14 @@ export function optimizePayload<T>(
     if (catalogOutcome.mode === "replaced") return;
     catalogOutcome = { mode: "native", reason };
   };
-  const excluded = new Set(config.excludeSkills);
+  const isExcluded = createSkillExclusionMatcher(config.excludeSkills);
   const visitCatalogs = (text: string, visit: (block: string, skills: Skill[]) => string): string => {
     if (!tagMetadata && !originalSkills) return visit(text, []);
     return text.replace(/<available_skills\b[^>]*>([\s\S]*?)<\/available_skills>/gi, (block: string, inner: string) => {
       if (inner.includes(AUTO_MARKER)) return block;
-      const skills = parseSkills(inner).filter((skill) => !excluded.has(skill.name));
+      const skills = parseSkills(inner);
       if (originalSkills) {
+        // Check ownership before exclusions so a wildcard cannot erase a foreign catalog.
         for (const skill of skills) {
           const registered = originalSkills.get(skill.name);
           if (!registered) {
@@ -379,24 +428,19 @@ export function optimizePayload<T>(
           }
         }
       }
-      return visit(block, skills);
+      const eligible = tagMetadata && config.excludeSkills?.length ? skills.filter((skill) => !isExcluded(skill.name)) : skills;
+      return visit(block, eligible);
     });
   };
-  const inspect = (text: string): string => tagMetadata ? text : visitCatalogs(text, (block) => {
+  const inspect = (text: string): string => visitCatalogs(text, (block) => {
     const preview = inspectStableSkillCatalog(block, {
       never: config.excludeSkills,
       intentMaxChars: config.intentMaxChars,
     });
-    if (preview.skills.length > 0) catalogFloors.push(preview.floorChars);
+    if (preview.skills.length > 0 || preview.floorChars > 0) catalogFloors.push(preview.floorChars);
     return block;
   });
-  replaceTextBlocks(source.system, inspect);
-  replaceSystemInstruction(source.systemInstruction, inspect);
-  if (typeof source.instructions === "string") inspect(source.instructions);
-  replaceMessageContent(source.messages, inspect);
-  replaceMessageContent(source.input, inspect);
-  replaceTranscriptContext(source.context, inspect);
-  replaceToolDescriptions(source.tools, inspect);
+  if (!tagMetadata) mapSystemText(source, inspect, true);
 
   let catalogIndex = 0;
   let remainingIntentBudget = Math.max(
@@ -410,7 +454,7 @@ export function optimizePayload<T>(
       return visitCatalogs(text, (block, parsed) => {
         const skills = parsed
           .map((skill) => originalSkills?.get(skill.name) ?? skill);
-        if (skills.length === 0) return block;
+        if (skills.length === 0) return renderStable(block);
         const limit = Math.min(4_000, config.catalogBudgetChars);
         const eligibleNames = new Set(skills.map((skill) => skill.name));
         const priority = uniqueInOrder([...(config.profile?.critical ?? []), ...(config.alwaysSkills ?? [])])
@@ -520,7 +564,7 @@ export function optimizePayload<T>(
       intentMaxChars: config.intentMaxChars,
       budgetChars: floorChars + remainingIntentBudget,
     });
-    if (result.skills.length === 0) return block;
+    if (result.skills.length === 0 && result.text === block) return block;
     if (result.text !== block) noteReplaced();
 
     catalogIndex += 1;
@@ -541,35 +585,7 @@ export function optimizePayload<T>(
     return result.text;
   }
 
-  let next: PayloadLike = source;
-
-  const system = replaceTextBlocks(source.system, transform);
-  if (system !== source.system) next = { ...next, system };
-
-  const systemInstruction = replaceSystemInstruction(
-    source.systemInstruction,
-    transform,
-  );
-  if (systemInstruction !== source.systemInstruction) {
-    next = { ...next, systemInstruction };
-  }
-
-  if (typeof source.instructions === "string") {
-    const instructions = transform(source.instructions);
-    if (instructions !== source.instructions) next = { ...next, instructions };
-  }
-
-  const messages = replaceMessageContent(source.messages, transform);
-  if (messages !== source.messages) next = { ...next, messages };
-
-  const input = replaceMessageContent(source.input, transform);
-  if (input !== source.input) next = { ...next, input };
-
-  const context = replaceTranscriptContext(source.context, transform);
-  if (context !== source.context) next = { ...next, context };
-
-  const tools = replaceToolDescriptions(source.tools, transform);
-  if (tools !== source.tools) next = { ...next, tools };
+  let next = mapSystemText(source, transform, true);
 
   budget.overBudgetChars = Math.max(
     budget.overBudgetChars,
@@ -592,14 +608,13 @@ export function optimizePayload<T>(
 
   let addedPrefetchChars = 0;
   let injectedSkills: string[] = [];
-  const prefetchPlan = tagMetadata ? undefined : planSkillPrefetch(catalogSkills, query, {
+  const prefetchPlan = tagMetadata ? undefined : planSkillPrefetch(catalogSkills, extractRequestQuery(normalizeRequest(payload)), {
     profile: config.profile,
     usagePrior: config.usagePrior,
     always: uniqueInOrder([
       ...(config.profile?.critical ?? []),
       ...(config.alwaysSkills ?? []),
     ]),
-    never: config.excludeSkills,
     targetTopK: config.prefetchTarget,
     minTopK: config.prefetchMin,
     maxTopK: config.prefetchMax,
@@ -623,6 +638,7 @@ export function optimizePayload<T>(
     }
   }
 
+  const originalLength = serializedLength(payload);
   const finalLength = serializedLength(next);
   if (
     !Number.isFinite(originalLength) ||

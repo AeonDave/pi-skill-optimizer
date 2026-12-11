@@ -91,8 +91,11 @@ The no-card compatibility pipeline is:
    within adaptive count and character budgets. Explicitly protected skills have
    their own guarantee; they can exceed ordinary prefetch budgets.
 
-This scoring pipeline is only the legacy/no-card request prefetch path. In that
-path, exact-name evidence comes from the normalized original query: whole skill
+Automatic prefetch uses this pipeline when the profile has no topic cards.
+Explicit skill searches can also use its lexical scores. The skill and tool
+rankers discard the English article `an` in a longer prose query when another
+significant term is present. A standalone identifier, `AN`, and accented forms
+such as Vietnamese `ăn` remain searchable. Exact-name evidence comes from the normalized original query: whole skill
 name (12), all skill-name tokens (8), or an exact profile phrase (7). Alias
 expansion contributes lexical retrieval evidence but is not itself promoted to
 that exact-match channel; this avoids giving short ambiguous aliases the same

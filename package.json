@@ -28,7 +28,7 @@
     "url": "https://github.com/AeonDave/pi-skill-optimizer/issues"
   },
   "engines": {
-    "node": ">=26.3.0"
+    "node": ">=22.19.0"
   },
   "files": [
     "src",
@@ -43,7 +43,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --test test/request.test.ts test/history.test.ts test/skills.test.ts test/skill-loader.test.ts test/tools.test.ts test/tool-search-renderer.test.ts test/optimize.test.ts test/tag-discovery.test.ts test/catalog.test.ts test/profile.test.ts test/activation.test.ts test/generate.test.ts test/init-validation.test.ts test/init.test.ts test/init-live.test.ts test/init-progress.test.ts test/init-worker.test.ts test/init-host.test.ts test/init-prompt.test.ts test/init-readiness.test.ts test/config.test.ts test/fuzz.test.ts test/output.test.ts test/output-recovery.test.ts test/output-pipeline.test.ts test/model-call.test.ts test/runtime.test.ts test/host-runtime.test.ts test/preloaded-worker.test.ts test/stats.test.ts test/usage.test.ts test/persistence.test.ts test/corpus.test.ts test/capture-catalog.test.ts test/measure.test.ts test/evaluation.test.ts test/luna.test.ts test/release-metadata.test.ts",
+    "test": "node --import tsx --test \"test/*.test.ts\"",
     "measure": "node --import tsx scripts/measure.ts",
     "bench": "node --import tsx scripts/bench.ts",
     "bench:perf": "node --import tsx scripts/perf-bench.ts",
@@ -52,7 +52,8 @@
     "bench:output": "node --import tsx scripts/output-bench.ts",
     "smoke:blackbox": "node --import tsx scripts/black-box-smoke.ts",
     "corpus:build": "node --import tsx scripts/build-real-corpus.ts",
-    "bench:real": "node --import tsx scripts/evaluate-real-corpus.ts"
+    "bench:real": "node --import tsx scripts/evaluate-real-corpus.ts",
+    "bench:request": "node --import tsx scripts/request-bench.ts"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
@@ -75,10 +76,10 @@
     }
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "^1.8.0",
-    "@earendil-works/pi-coding-agent": "^1.8.0",
-    "@earendil-works/pi-tui": "^1.8.0",
-    "@types/node": "^26.6.3",
+    "@earendil-works/pi-ai": "1.9.1",
+    "@earendil-works/pi-coding-agent": "1.9.1",
+    "@earendil-works/pi-tui": "1.9.1",
+    "@types/node": "^22.20.7",
     "tsx": "^4.23.13",
     "typebox": "^1.4.6",
     "typescript": "^5.9.3"
@@ -88,5 +89,10 @@
       "./src/index.ts"
     ],
     "image": "https://raw.githubusercontent.com/AeonDave/pi-skill-optimizer/v3.2.3/assets/banner.png"
+  },
+  "overrides": {
+    "@earendil-works/pi-coding-agent@1.9.1": {
+      "minimatch": "11.0.12"
+    }
   }
 }

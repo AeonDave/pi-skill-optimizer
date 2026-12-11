@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { exhaustiveDescriptionDuplicates } from "../scripts/lib/description-audit-oracle.ts";
 import {
 	auditSkillDescriptions,
 	catalogFingerprint,
@@ -12,6 +13,7 @@ import {
 	renderStableSkillCatalog,
 	searchSkillCatalog,
 	tokenize,
+	tokenizeSearchQuery,
 	type Skill,
 } from "../src/skills.ts";
 import { normalizeProfile } from "../src/profile.ts";
@@ -43,6 +45,30 @@ test("tokenize handles Unicode, camel case, separators, stopwords, and entities"
 		"github", "address", "comments", "applicazione", "mobile",
 	]);
 	assert.deepEqual(tokenize("a to of 4096"), []);
+});
+
+test("the English article an cannot supply lexical evidence for unrelated prose", () => {
+	const inventory = skill("warehouse-scan", "Convert an inventory from a printed manifest to a barcode ledger.");
+	assert.deepEqual(tokenizeSearchQuery("An inventory and an almond cake"), ["inventory", "almond", "cake"]);
+	assert.deepEqual(tokenizeSearchQuery("AN chart"), ["an", "chart"]);
+	assert.deepEqual(tokenizeSearchQuery("ăn cơm"), ["an", "com"]);
+	assert.deepEqual(tokenizeSearchQuery("un an"), ["an"]);
+	assert.deepEqual(tokenizeSearchQuery("an-report"), ["an", "report"]);
+	assert.deepEqual(tokenizeSearchQuery("an_report"), ["an", "report"]);
+	assert.equal(planSkillPrefetch([inventory], "Bake an almond cake").hasSignal, false);
+	assert.deepEqual(searchSkillCatalog([inventory], "Bake an almond cake").items, []);
+
+	const exact = searchSkillCatalog([inventory, skill("an", "Report on attendance numbers.")], "an");
+	assert.equal(exact.items[0]?.name, "an");
+	assert.equal(exact.items[0]?.confidence, 1);
+	const multilingual = [skill("rice-menu", "Món ăn Việt Nam.")];
+	assert.equal(searchSkillCatalog(multilingual, "ăn cơm").items[0]?.name, "rice-menu");
+});
+
+test("compacted descriptions never split an astral character at the budget boundary", () => {
+	assert.equal(compactDescription("🦋 artwork", 1), "");
+	assert.equal(compactDescription("🦋 artwork", 2), "🦋");
+	assert.equal(compactDescription("x🦋artwork", 5), "x...");
 });
 
 test("parseSkills reads canonical XML and the dense TSV representation", () => {
@@ -446,6 +472,16 @@ test("search cursors reject profile changes that reorder ranked results", () => 
 	}), /Invalid or stale/);
 });
 
+test("cached ranking fields refresh when a profile example is edited in place", () => {
+	const skills = [skill("alpha", "Review prose."), skill("beta", "Record project decisions.")];
+	const profile = normalizeProfile({ queries: { beta: ["winter gardening"] } });
+	const search = (query: string) => searchSkillCatalog(skills, query, { profile }).items.map(({ name }) => name);
+	assert.deepEqual(search("winter gardening"), ["beta"]);
+	profile.queries.beta![0] = "spring pruning";
+	assert.deepEqual(search("winter gardening"), []);
+	assert.deepEqual(search("spring pruning"), ["beta"]);
+});
+
 test("rank-neutral usage changes preserve search pagination", () => {
 	const skills = [
 		skill("alpha", "Cloud deployment workflow."),
@@ -492,6 +528,55 @@ test("description audit reports source-level token waste and routing defects", (
 	assert.equal(report.counts.duplicate_description, 1);
 	assert.equal(report.issues.find(({ code }) => code === "duplicate_description")?.relatedSkill, "duplicate-a");
 	assert.ok(report.estimatedReducibleChars > 0);
+});
+
+test("description audit matches exhaustive Jaccard across input orders and thresholds", () => {
+	const words = ["archive", "édition", "Büro", "français", "inventário", "källor", "pagine", "東京", "وثائق",
+		"catalogue", "repérage", "revue", "sortie", "vorlage", "检查", "différent", "résumé", "archive"];
+	let state = 875_603;
+	const next = () => (state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0);
+	const descriptions: Skill[] = [];
+	for (let index = 0; index < 144; index++) {
+		const offset = next() % words.length;
+		let description = words.filter(() => (next() >>> 28) < 10).join(" ");
+		if (index % 9 === 0) description = descriptions[offset]?.description ?? "";
+		else if (index % 13 === 0) description = "\t✨\r\n短";
+		else if (index % 17 === 0) description = "four distinct compact words";
+		descriptions.push(skill(`guide-${index}`, description));
+	}
+	for (const ordered of [descriptions, [...descriptions].reverse()]) {
+		for (const threshold of [-Infinity, 0.4, 0.7, 5 / 7, 0.8, 8 / 9, 0.9, 1, 1.5, Infinity]) {
+			const expected = exhaustiveDescriptionDuplicates(ordered, threshold);
+			const report = auditSkillDescriptions(ordered, { duplicateThreshold: threshold });
+			const actual = report.issues.filter(({ code }) => code === "duplicate_description")
+				.map(({ name, relatedSkill }) => [name, relatedSkill]);
+			assert.deepEqual(actual, expected, `threshold ${threshold}, first skill ${ordered[0]!.name}`);
+		}
+	}
+});
+
+test("a NaN duplicate threshold uses the default without inventing matches", () => {
+	const fixtures = [
+		skill("handbook", "Review editorial drafts, copy, references, citations and layout."),
+		skill("catalog", "Verify inventory codes, quantities, vendors, prices and discounts."),
+		skill("catalog-copy", "Verify inventory codes, quantities, vendors, prices and discounts."),
+	];
+	const report = auditSkillDescriptions(fixtures, { duplicateThreshold: Number.NaN });
+	assert.deepEqual(report, auditSkillDescriptions(fixtures));
+	assert.equal(report.counts.duplicate_description, 1);
+	assert.equal(report.issues.find(({ code }) => code === "duplicate_description")?.relatedSkill, "catalog");
+});
+
+test("description audit keeps the first threshold match ahead of a later exact copy", () => {
+	const shared = "révision échéance classement édition formulaire registre scénario carton preuve";
+	const decoys = Array.from({ length: 42 }, (_, index) =>
+		skill(`decoy-${index}`, `review-${index} preview${index} calendar${index} archive${index} record${index} project${index}`));
+	const fixtures = [...decoys, skill("earlier", shared), skill("exact", `${shared} catalogue`),
+		skill("lookup", `catalogue ${shared}`)];
+	const correct = (duplicateThreshold: number) => auditSkillDescriptions(fixtures, { duplicateThreshold }).issues
+		.find(({ name, code }) => name === "lookup" && code === "duplicate_description")?.relatedSkill;
+	assert.equal(correct(0.9), "earlier");
+	assert.equal(correct(1), "exact");
 });
 
 test("compactDescription preserves routing signal inside one hard limit", () => {
