@@ -502,12 +502,16 @@ test("default archive operations reject symlinks and junctions in either managed
 
 test("POSIX default archives retain private legacy receipts and ignore foreign or shared roots", { skip: !process.geteuid }, (t) => {
 	const root = tempDir();
-	const legacy = join(root, "pi-skill-optimizer");
+	const alias = join(root, "temp-alias");
+	const legacy = join(alias, "pi-skill-optimizer");
 	const directory = join(legacy, "outputs");
 	try {
+		const storage = join(root, "storage");
+		fs.mkdirSync(storage, { mode: 0o700 });
+		fs.symlinkSync(storage, alias, "dir");
 		const id = saveTemporaryOutput("existing legacy receipt", { directory, now: 1_000, ttlMs: 500 });
 		assert.ok(id);
-		withArchiveTempDirectory(root, () => {
+		withArchiveTempDirectory(alias, () => {
 			assert.equal(resolveTemporaryOutput(id, { now: 1_100 }), "existing legacy receipt");
 			assert.equal(saveTemporaryOutput("existing legacy receipt", { now: 1_200, ttlMs: 1_000 }), id);
 			assert.equal(resolveTemporaryOutput(id, { now: 1_800 }), "existing legacy receipt");
@@ -517,15 +521,22 @@ test("POSIX default archives retain private legacy receipts and ignore foreign o
 			fs.chmodSync(legacy, 0o700);
 			const local = saveTemporaryOutput("separate current archive", { now: 1_900, ttlMs: 5_000 });
 			assert.ok(local);
+			const canonicalLegacy = fs.realpathSync(legacy);
+			let foreignOwnerChecked = false;
 			const originalLstat = fs.lstatSync;
 			const foreign = t.mock.method(fs, "lstatSync", (path: Parameters<typeof originalLstat>[0]) => {
 				const info = originalLstat(path);
-				if (path === legacy) info.uid = process.geteuid!() + 1;
+				if (path === canonicalLegacy) {
+					info.uid = process.geteuid!() + 1;
+					foreignOwnerChecked = true;
+				}
 				return info;
 			});
 			syncBuiltinESMExports();
 			try {
-				assert.equal(resolveTemporaryOutput(id, { now: 1_800 }), undefined);
+				const resolved = resolveTemporaryOutput(id, { now: 1_800 });
+				assert.ok(foreignOwnerChecked, "lookup must check the canonical legacy directory's ownership");
+				assert.equal(resolved, undefined);
 				assert.equal(cleanupTemporaryOutputs({ now: 3_000 }), 0);
 				assert.equal(resolveTemporaryOutput(local, { now: 3_000 }), "separate current archive");
 			} finally {
