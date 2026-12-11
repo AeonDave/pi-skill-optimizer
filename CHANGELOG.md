@@ -2,7 +2,7 @@
 
 All notable changes are documented here.
 
-## Unreleased
+## 3.2.4 - 2026-12-11
 
 - Target Pi 1.9.1 and its Node.js 22.19 minimum. Optimize its native skills section once per request and preserve the model, codemode, MCP and preloaded worker sections. Use the host’s workspace trust decision for local configuration and profiles.
 - Preserve Pi’s MCP declaration rules, codemode access, structured results and native pagination. Shorten results only while their recovery tool is available.

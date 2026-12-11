@@ -14,7 +14,7 @@ pi install npm:@aeondave/pi-skill-optimizer
 | Need | Command |
 | --- | --- |
 | Install only in this project | `pi install -l npm:@aeondave/pi-skill-optimizer` |
-| Pin version 3.2.3 | `pi install npm:@aeondave/pi-skill-optimizer@3.2.3` |
+| Pin version 3.2.4 | `pi install npm:@aeondave/pi-skill-optimizer@3.2.4` |
 | Update an unpinned install | `pi update npm:@aeondave/pi-skill-optimizer` |
 
 Restart Pi after installing or updating, then run `/skill-optimizer` to inspect
