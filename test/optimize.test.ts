@@ -44,6 +44,29 @@ function textOf(value: unknown): string {
   return JSON.stringify(value);
 }
 
+test("saving counts use only edited text, even beside large results and images", () => {
+  let serialized = 0;
+  const details = { toJSON() { serialized++; return "metadata"; } };
+  const question = 'PostgreSQL schema rollback "λ"\n\\\t😀\ud800';
+  const system = catalog().replace("Detailed", 'Detailed "quoted" \\ 🚀');
+  const result = { role: "toolResult", details, content: [{ type: "text", text: "log".repeat(12_000) }] };
+  const image = { type: "image", data: "x".repeat(64_000) };
+  const human = { role: "user", content: [{ type: "text", text: question }, image] };
+  for (const payload of [
+    { system, messages: [result, human] },
+    { instructions: system, input: [human], details },
+    { context: { messages: [{ role: "system", sections: { skills: system } }, result, human] } },
+    { systemInstruction: { parts: [{ text: system }] }, contents: [{ role: "user", parts: [{ text: question }] }], details },
+  ]) {
+    serialized = 0;
+    const optimized = optimizePayload(payload, config());
+    assert.ok(optimized.removedChars > 0);
+    assert.ok(optimized.addedPrefetchChars > 0);
+    assert.equal(serialized, 0, "untouched result metadata is irrelevant to the size difference");
+    assert.equal(optimized.removedChars, JSON.stringify(payload).length - JSON.stringify(optimized.next).length);
+  }
+});
+
 test("AUTO keeps one query-independent base and uses a live human overlay", () => {
   const system = catalog();
   const database = optimizePayload(
@@ -63,6 +86,15 @@ test("AUTO keeps one query-independent base and uses a live human overlay", () =
   assert.match(textOf(database.next), /database-migration/);
   assert.match(textOf(browser.next), /browser-testing/);
   assert.equal(textOf((database.next as { system: string }).system).includes("prefetch"), false);
+});
+
+test("a question after long pasted context still selects a relevant prefetch", () => {
+  const prompt = "Context\n" + "z".repeat(6000) + "\nPlan PostgreSQL schema migration rollback";
+  const request = { system: catalog(), messages: [{ role: "user", content: prompt }] };
+  const result = optimizePayload(request, config());
+  assert.ok(result.selected.includes("database-migration"));
+  assert.ok(result.next.messages[0].content.startsWith(prompt));
+  assert.equal(request.messages[0].content, prompt);
 });
 
 test("AUTO never removes tools from the request", () => {
@@ -185,6 +217,17 @@ test("forced projection rewrites only the known system section in Pi provider en
   }
   const ambiguous = { instructions: section + section };
   assert.equal(projectForcedPrompt(ambiguous, section, optimized), ambiguous);
+});
+
+test("ambiguous forced projections spanning distinct system fields leave every copy untouched", () => {
+  const section = "<skills>catalog</skills>";
+  for (const payload of [
+    { system: [{ type: "text", text: section }, { type: "text", text: section }] },
+    { instructions: section, input: [{ role: "developer", content: section }] },
+    { messages: [{ role: "system", content: section + section }, { role: "system", content: section }] },
+  ]) {
+    assert.equal(projectForcedPrompt(payload, section, "replacement"), payload);
+  }
 });
 
 test("OpenAI Responses optimizes a developer catalog inside input without touching cache metadata", () => {

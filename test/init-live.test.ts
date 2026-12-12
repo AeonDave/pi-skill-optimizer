@@ -12,8 +12,10 @@ import { readStoredProfile } from "../src/persistence.ts";
 
 function liveRuntime(skillCount = 2, immediateCalls = 0) {
 	const root = mkdtempSync(join(tmpdir(), "sko-init-live-"));
-	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
-	process.env.PI_CODING_AGENT_DIR = join(root, "agent");
+	const env = { PI_CODING_AGENT_DIR: join(root, "agent"), TMPDIR: root, TMP: root, TEMP: root };
+	const previousEnv = Object.entries(env).map(([key]) => [key, process.env[key]] as const);
+	// Session shutdown expires archived outputs. Keep that cleanup inside the fixture.
+	Object.assign(process.env, env);
 	const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => unknown>();
 	let command!: (args: string, ctx: ExtensionContext) => Promise<void>;
 	const api = {
@@ -76,8 +78,10 @@ function liveRuntime(skillCount = 2, immediateCalls = 0) {
 		calls: () => calls, release,
 		cleanup() {
 			handlers.get("session_shutdown")?.({}, ctx);
-			if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-			else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+			for (const [key, value] of previousEnv) {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
 			rmSync(root, { recursive: true, force: true });
 		},
 	};

@@ -4,9 +4,9 @@
 
 Pi extension that reduces repeated request tokens through one AUTO discovery contract, dynamic tool activation, and recoverable tool-output reduction. TypeScript is loaded by Pi through jiti without a build step.
 
-Runtime floor: Pi 1.9.1 and Node.js 22.19, matching Pi. Use current Pi APIs; do not add shims for older runtimes. Reading existing user profiles is a data-preservation requirement, not a promise of support for old Pi versions.
+Runtime floor: Pi 1.10.0 and Node.js 22.19, matching Pi. Use current Pi APIs; do not add shims for older runtimes. Reading existing user profiles is a data-preservation requirement, not a promise of support for old Pi versions.
 
-Development host packages and integration tests currently target Pi 1.9.1; keep all three Pi development packages aligned. Wildcard peers remain host-provided.
+Development host packages and integration tests currently target Pi 1.10.0. Keep all three Pi development packages aligned and use the host's TypeBox version. Wildcard peers remain host-provided.
 
 ## Package distribution
 
@@ -79,7 +79,7 @@ Remote corpus and provider runs are explicit and never part of `npm test`.
 - Exact names and profile phrases match whole normalized token sequences, never character substrings (`git` is not an exact match for `digital`). Cache catalog-derived features, not mutable caller objects or query-specific scores.
 - Prefetch is separate from the base and appends only selected skill names and descriptions (catalog metadata, not full `SKILL.md` instructions) to the latest genuine human block.
 - A nonempty host `systemPromptOptions.sections.skills` is opaque ownership by another extension: skip only skill catalog rewriting/prefetch in both request passes, retain metadata/resolver and tool grants, and report the `custom` outcome. Observe the shared section after all start handlers so extension order cannot change this policy.
-- Plan catalog substitution and any prefetch in `context_with_system` while Pi retains human/custom provenance. Among named sections, transform only `skills`. Preserve the native model switch patch, project instructions, `codemode`, and `mcp_servers`. An explicit forced prompt is projected after the context hook. Prepare its unique matching skills section in context and apply that exact replacement at `before_provider_request`, accounting once upon a verified match. Ordinary structured requests skip the provider pass.
+- Plan catalog substitution and any prefetch in `context_with_system` while Pi retains human/custom provenance. Among named sections, transform only `skills`. Preserve the native model switch patch, project instructions, `codemode`, and `mcp_servers`. An explicit forced prompt is projected after the context hook. Prepare only its unique matching skills section, omit user prefetch and apply that exact replacement at `before_provider_request`, accounting once upon a verified match. Ordinary structured requests skip the provider pass.
 - Never derive intent from tool or function results, assistant text, injected context, or image metadata.
 - Overlay insertion is idempotent, minimally clones the modified provider branch, and preserves identity without a target.
 - Empty input must not manufacture a ranking signal.
@@ -94,7 +94,7 @@ Remote corpus and provider runs are explicit and never part of `npm test`.
 ## Dynamic tool invariants
 
 - Keep core, configured, already used, and bounded predicted tools active.
-- Preserve the host grant for `optimizer_tool_search` and leave Pi's `tool_search` and active MCP tools under host control. `optimizer_tool_search` is model-only. Inactive `mcp__` tools are discoverable through Pi's native tools, which own schema declarability and server readiness.
+- Preserve the host grant for `optimizer_tool_search` and leave Pi's `tool_search`, active MCP tools and pending MCP namespaces under host control. `optimizer_tool_search` is model-only. Inactive `mcp__` tools are discoverable through Pi's native tools, which own schema declarability and server readiness.
 - Skip proactive pruning when codemode is active to preserve the current callable direct tools. Restore optimizer deferrals only within the observed baseline when its resolver is absent.
 - Search is paginated and activates bounded results through Pi's runtime API.
 - Never strand an in-progress provider tool loop by deactivating a used tool.

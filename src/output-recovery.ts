@@ -8,12 +8,19 @@ export function sliceOutputLines(text: string, startLine = 1, lineCount = 200): 
 	if (!Number.isSafeInteger(lineCount) || lineCount < 1 || lineCount > 1000) {
 		throw new RangeError("lineCount must be an integer from 1 to 1000");
 	}
-	const starts = [0];
-	for (const match of text.matchAll(/\r\n|\n|\r/g)) starts.push(match.index + match[0].length);
-	const totalLines = starts.length;
+	// Count every line for pagination, retaining only this page's two offsets.
+	let totalLines = 1;
+	let from = 0;
+	let to = text.length;
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		if (code !== 10 && code !== 13) continue;
+		if (code === 13 && text.charCodeAt(i + 1) === 10) i++;
+		totalLines++;
+		if (totalLines === startLine) from = i + 1;
+		if (totalLines - startLine === lineCount) to = i + 1;
+	}
 	if (startLine > totalLines) return { text: "", startLine, lineCount: 0, totalLines };
 	const count = Math.min(lineCount, totalLines - startLine + 1);
-	const from = starts[startLine - 1];
-	const to = starts[startLine - 1 + count] ?? text.length;
 	return { text: text.slice(from, to), startLine, lineCount: count, totalLines };
 }

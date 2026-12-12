@@ -884,6 +884,10 @@ test("all runtime tool errors throw and protected tool results remain verbatim",
 	try {
 		await beforePrompt(runtime, "Review the PostgreSQL migration.");
 		await assert.rejects(
+			executeTool(runtime, "skill_search", { action: "typo", name: "missing-skill" }),
+			/Unknown skill_search action/,
+		);
+		await assert.rejects(
 			executeTool(runtime, "skill_search", { action: "load", name: "missing-skill" }),
 			/Unknown skill name: missing-skill/,
 		);
@@ -1037,6 +1041,32 @@ test("status command reports clear init readiness without changing the model pro
 	}
 });
 
+test("catalog search never promotes a contextual-only companion as a lexical rescue", async () => {
+	const skills = [
+		{ ...modelSkill("database-migration"), description: "Plan database migrations." },
+		{ ...modelSkill("architecture-method"), description: "Design module boundaries." },
+	];
+	const runtime = createRuntime({ skills });
+	try {
+		writeFileSync(getProfilePaths(runtime.cwd).global, JSON.stringify({
+			activation: {
+				"database-migration": { kind: "specialist", tasks: ["software-change"] },
+				"architecture-method": { kind: "workflow", tasks: ["software-change"] },
+			},
+			catalog: { version: 1, cards: Object.fromEntries(skills.map(({ name, description }, index) => [
+				name, { summary: description, tags: [index ? "architecture" : "data"], sourceHash: hashSkill(name, description) },
+			])) },
+		}));
+		const query = "database migration";
+		await runtime.fire("before_agent_start", { prompt: query, systemPromptOptions: { sections: {}, skills } });
+		for (const filters of [{}, { tags: ["data"] }]) {
+			const result = await executeTool(runtime, "skill_search", { action: "search", query, ...filters }) as { content: Array<{ text: string }> };
+			const page = JSON.parse(result.content[0].text);
+			assert.deepEqual(page.items.map(({ name }: { name: string }) => name), ["database-migration"]);
+		}
+	} finally { runtime.dispose(); }
+});
+
 test("tag browsing exposes method skills, exact loads and stale unclassified cards through the real tool", async () => {
 	const skill = modelSkill();
 	const stale = { ...skill, name: "stale-guidance", description: "The source description has changed." };
@@ -1088,7 +1118,7 @@ test("a failed registry rebuild after session reset keeps native discovery inste
 });
 
 function nativeCatalogBlock(skill: Skill): string {
-	return `<available_skills><skill><name>${skill.name}</name><description>${skill.description}</description><location>${skill.filePath ?? ""}</location></skill></available_skills>`;
+	return nativeCatalogBlocks([skill]);
 }
 
 function writeTagCatalogProfile(runtime: ReturnType<typeof createRuntime>, skill: Skill): void {
@@ -1100,6 +1130,49 @@ function writeTagCatalogProfile(runtime: ReturnType<typeof createRuntime>, skill
 function lastStatus(runtime: ReturnType<typeof createRuntime>): string {
 	return runtime.notifications.at(-1) ?? "";
 }
+
+test("loading a skill cannot rewrite the same turn's prefetch but informs the next turn", async () => {
+	const runtime = createRuntime({ config: { prefetchMin: 1, prefetchTarget: 1, prefetchMax: 1 } });
+	try {
+		const skills = Array.from({ length: 10 }, (_, index) => {
+			const name = `assistant-${index}`;
+			const baseDir = join(runtime.cwd, name);
+			mkdirSync(baseDir);
+			const filePath = join(baseDir, "SKILL.md");
+			writeFileSync(filePath, "Instructions");
+			return { ...modelSkill(name), description: "Review presentation changes. ".repeat(10), baseDir, filePath };
+		});
+		const block = nativeCatalogBlocks(skills);
+		const turn = { prompt: "review presentation changes", systemPromptOptions: { sections: {}, skills } };
+		const messages = [{ role: "system", sections: { skills: block } }, { role: "user", content: turn.prompt }];
+		const project = async () => (await runtime.fire("context_with_system", { messages }))[0] as { messages: typeof messages };
+		await runtime.fire("before_agent_start", turn);
+		const first = await project();
+		assert.ok(first.messages[1]!.content!.includes("assistant-0"));
+		await executeTool(runtime, "skill_search", { action: "load", name: "assistant-1" });
+		const next = await project();
+		assert.deepEqual(next, first, "provider continuation keeps the original prefix");
+		await runtime.fire("before_agent_start", turn);
+		assert.ok((await project()).messages[1]!.content!.includes("assistant-1"));
+	} finally { runtime.dispose(); }
+});
+
+test("a registry cannot serve project skill files after workspace trust is withdrawn", async () => {
+	const runtime = createRuntime();
+	try {
+		const filePath = join(runtime.cwd, "SKILL.md");
+		writeFileSync(filePath, "Project instructions");
+		const skill = { ...modelSkill(), baseDir: runtime.cwd, filePath, sourceInfo: { scope: "project" } };
+		const turn = { prompt: "test", systemPromptOptions: { sections: {}, skills: [skill] } };
+		await runtime.fire("before_agent_start", turn);
+		const load = () => executeTool(runtime, "skill_search", { action: "load", name: skill.name });
+		await load();
+		runtime.ctx.isProjectTrusted = () => false;
+		await assert.rejects(load(), /workspace|registry|unknown skill/i);
+		await runtime.fire("before_agent_start", turn);
+		await assert.rejects(load(), /unknown skill/i);
+	} finally { runtime.dispose(); }
+});
 
 test("status reports the catalog substitution that actually reached the latest request", async () => {
 	const skill = { ...modelSkill(), description: "Review independently testable application boundaries. ".repeat(100) };
@@ -1165,6 +1238,27 @@ test("a forced standalone catalog is reported as replaced only once its prepared
 		assert.ok(runtime.statuses.at(-1)?.includes("catalog replaced"), String(runtime.statuses.at(-1)));
 		await runtime.command();
 		assert.ok(lastStatus(runtime).includes("last catalog:   replaced"), lastStatus(runtime));
+	} finally { runtime.dispose(); }
+});
+
+test("a forced prompt cannot leave project prefetch in user text if the projection is discarded", async () => {
+	const runtime = createRuntime();
+	try {
+		const skills = Array.from({ length: 10 }, (_, i) => ({
+			...modelSkill(`project-${i}`), sourceInfo: { ...modelSkill().sourceInfo, scope: "project" as const },
+			description: "Trace project diagnostics using regression tests. ".repeat(10),
+		}));
+		const native = nativeCatalogBlocks(skills);
+		const prompt = "Trace project diagnostics";
+		const messages = [{ role: "user", content: prompt }];
+		await runtime.fire("before_agent_start", { prompt, systemPromptOptions: { sections: {}, skills, forceSystemPrompt: native } });
+		const [patched] = await runtime.fire("context_with_system", { messages });
+		assert.equal(patched, undefined);
+		const project = async (system: string) => (await runtime.fire("before_provider_request", { payload: { system, messages } }))[0];
+		assert.equal(await project("user-selected replacement"), undefined);
+		assert.ok(await project(native), "a confirmed projection still compresses the forced system catalog");
+		runtime.ctx.isProjectTrusted = () => false;
+		assert.equal(await project(native), undefined);
 	} finally { runtime.dispose(); }
 });
 

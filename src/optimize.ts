@@ -9,6 +9,7 @@ import {
   type Skill,
 } from "./skills.js";
 import {
+  PREFETCH_MARKER,
   appendToLatestHumanInput,
   extractRequestQuery,
   normalizeRequest,
@@ -111,8 +112,6 @@ export interface OptimizeResult<T> {
 
 type SkillCatalogBudget = ReturnType<typeof renderStableSkillCatalog>["budget"];
 
-const PREFETCH_MARKER = "<!--skill-optimizer:prefetch:v2-->";
-
 interface TextBlock {
   type?: unknown;
   text?: unknown;
@@ -146,12 +145,33 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function serializedLength(value: unknown): number {
-  try {
-    return JSON.stringify(value).length;
-  } catch {
-    return Number.POSITIVE_INFINITY;
+/**
+ * Both rewrites clone only paths to changed strings. For a shape-preserving edit, JSON keys,
+ * separators and untouched subtrees cancel exactly, including images and long tool results.
+ * A shape change is outside this contract and must keep the original request.
+ */
+function serializedTextDelta(before: unknown, after: unknown): number {
+  if (before === after) return 0;
+  if (typeof before === "string" && typeof after === "string") {
+    return JSON.stringify(after).length - JSON.stringify(before).length;
   }
+  let delta = 0;
+  if (Array.isArray(before) && Array.isArray(after) && before.length === after.length) {
+    for (let i = 0; i < before.length; i++) {
+      if (before[i] !== after[i]) delta += serializedTextDelta(before[i], after[i]);
+    }
+    return delta;
+  }
+  if (isRecord(before) && isRecord(after)) {
+    const keys = Object.keys(after);
+    if (Object.keys(before).length !== keys.length) return NaN;
+    for (const key of keys) {
+      if (!Object.hasOwn(before, key)) return NaN;
+      if (before[key] !== after[key]) delta += serializedTextDelta(before[key], after[key]);
+    }
+    return delta;
+  }
+  return NaN;
 }
 
 function emptyBudget(config: OptimizeConfig): OptimizeBudget {
@@ -328,10 +348,15 @@ function mapSystemText(source: PayloadLike, transform: (text: string) => string,
 /** Restore one prepared skill section in the provider's projection of a forced prompt. */
 export function projectForcedPrompt(payload: unknown, original: string, optimized: string): unknown {
   if (!isRecord(payload) || original === optimized || !original) return payload;
-  return mapSystemText(payload, (text) => {
+  let matches = 0;
+  const next = mapSystemText(payload, (text) => {
     const start = text.indexOf(original);
-    return start < 0 || start !== text.lastIndexOf(original) ? text : text.slice(0, start) + optimized + text.slice(start + original.length);
+    if (start < 0) return text;
+    matches += start === text.lastIndexOf(original) ? 1 : 2;
+    return matches === 1 ? text.slice(0, start) + optimized + text.slice(start + original.length) : text;
   }, false);
+  // A second system field can contain an unrelated copy of the same XML.
+  return matches === 1 ? next : payload;
 }
 
 function uniqueInOrder(values: Iterable<string>): string[] {
@@ -631,20 +656,15 @@ export function optimizePayload<T>(
         PREFETCH_MARKER,
       ) as PayloadLike;
       if (withPrefetch !== next) {
-        addedPrefetchChars = serializedLength(withPrefetch) - serializedLength(next);
+        addedPrefetchChars = serializedTextDelta(next, withPrefetch);
         next = withPrefetch;
         injectedSkills = selectedSkills.map((skill) => skill.name);
       }
     }
   }
 
-  const originalLength = serializedLength(payload);
-  const finalLength = serializedLength(next);
-  if (
-    !Number.isFinite(originalLength) ||
-    !Number.isFinite(finalLength) ||
-    finalLength >= originalLength
-  ) {
+  const removedChars = -serializedTextDelta(payload, next);
+  if (!Number.isFinite(removedChars) || !Number.isFinite(addedPrefetchChars) || removedChars <= 0) {
     return {
       next: payload,
       removedChars: 0,
@@ -664,7 +684,7 @@ export function optimizePayload<T>(
 
   return {
     next: next as T,
-    removedChars: originalLength - finalLength,
+    removedChars,
     baseRemovedChars,
     addedPrefetchChars: Math.max(0, addedPrefetchChars),
     selected: injectedSkills,

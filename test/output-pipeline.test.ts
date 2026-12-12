@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { DEFAULT_CONFIG, getOutputConfig } from "../src/config.ts";
+import { deduplicateToolResultHistory } from "../src/history.ts";
+import { decodeColumnarJson, shouldReduceToolResult } from "../src/output.ts";
 import { reduceToolOutput, type OutputExtraction } from "../src/output-pipeline.ts";
 import { EMPTY_PROVIDER_CACHE_TELEMETRY } from "../src/stats.ts";
 
@@ -25,11 +27,31 @@ test("small and disabled results perform no extraction or archive work", async (
 	assert.equal(io.archived.length, 0);
 });
 
+test("excluded commands passed via a launcher never reach model extraction", async () => {
+	for (const command of [
+		"env LANG=C /bin/cat file.txt",
+		"env -C workspace cat file.txt",
+		'env --chdir "working dir" cat file.txt',
+		"sudo -D workspace cat file.txt",
+		"sudo --chdir workspace -u worker cat file.txt",
+	]) {
+		const io = ports(async () => assert.fail(`excluded command reached the provider: ${command}`));
+		const result = await reduceToolOutput(text, config, { ...io, command });
+		assert.equal(result.extractionOutcome, undefined);
+		assert.match(result.text, /skill-optimizer:smart/);
+		assert.deepEqual(io.archived, [text]);
+	}
+});
+
 test("lossless columnar output takes precedence over model extraction", async () => {
 	const original = JSON.stringify(Array.from({ length: 100 }, (_, id) => ({ identifier: id, status: "pending", owner: "service" })));
 	const io = ports(async () => assert.fail("columnar data needs no extraction"));
 	const result = await reduceToolOutput(original, config, io);
-	assert.match(result.text, /skill-optimizer:columnar/);
+	assert.equal(JSON.parse(result.text).$recovery, `[skill-optimizer:columnar; full=${handle}]`);
+	assert.deepEqual(decodeColumnarJson(result.text), JSON.parse(original));
+	assert.equal(shouldReduceToolResult({ toolName: "read", text: result.text, outputTools: ["read"] }), false);
+	const history = [{ content: result.text }, { content: result.text }];
+	assert.equal(deduplicateToolResultHistory(history, { minBytes: 1 }).next, history);
 	assert.equal(result.extractionOutcome, undefined);
 	assert.deepEqual(io.archived, [original]);
 });

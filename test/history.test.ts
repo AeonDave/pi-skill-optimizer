@@ -95,6 +95,50 @@ test("repeated contexts reuse admitted handles without evicting them or admittin
 	assert.equal(first.resolve(first.artifacts[0]!.id)?.text, firstText, "the admitted handle remains resolvable");
 });
 
+test("history leaves native limits, RTK results and existing recovery markers intact", () => {
+	const content = large("plain text ");
+	const details = [
+		{ fullOutputPath: "native.log" }, { truncation: { truncated: true } },
+		{ matchLimitReached: 100 }, { entryLimitReached: 500 }, { resultLimitReached: 1000 },
+		{ linesTruncated: true }, { rtkHandled: true }, { reducedBy: "rtk" },
+	];
+	const results = details.map((details) => ({ content, details }));
+	const marked = [{ content: `[rtk:shortened]\n${content}` }, { content: `${content}\n[skill-optimizer:smart; full=sko:test]` }];
+	const input = [{ content }, ...results, ...marked, ...marked, { content }];
+	const result = deduplicateToolResultHistory(input);
+	assert.equal(result.duplicates, 1, "only the final plain copy can become a reference");
+	for (let i = 0; i < input.length - 1; i++) assert.equal(result.next[i], input[i]);
+});
+
+test("history deduplicates only text while keeping each structured result", () => {
+	const content = large("plain text ");
+	const input = [
+		{ content, structuredContent: { count: 11 } },
+		{ content, structuredContent: { count: 17 }, details: { truncation: { truncated: false } } },
+	];
+	const result = deduplicateToolResultHistory(input);
+	assert.equal(result.duplicates, 1);
+	assert.equal(result.next[0], input[0]);
+	assert.equal(result.next[1].structuredContent, input[1].structuredContent);
+	assert.equal(result.next[1].details, input[1].details);
+});
+
+test("history checks evidence only once per duplicated result and never on unique results", () => {
+	const visits: string[] = [];
+	const marker = /special note/;
+	const matches = marker.test.bind(marker);
+	marker.test = (line) => { visits.push(line); return matches(line); };
+	const unique = { content: large("unique ") };
+	const held = { content: large("special note ") };
+	const regular = { content: large("regular ") };
+	const input = [unique, held, regular, held, regular, held, regular];
+	const result = deduplicateToolResultHistory(input, { protectedPatterns: [marker] });
+	assert.equal(result.duplicates, 2);
+	assert.equal(result.next[3], held);
+	assert.equal(result.next[5], held);
+	assert.deepEqual(visits, [held.content, regular.content]);
+});
+
 test("never changes errors, protected evidence, images, mixed content, or small results", () => {
 	const error = large("fatal failure ");
 	const explicitError = large("plain but marked ");

@@ -98,17 +98,28 @@ test("an old lock is preserved and reports safe manual recovery guidance", () =>
 	}
 });
 
-test("a stale malformed lock is preserved with actionable recovery guidance", () => {
+test("a stale malformed lock times out even with a frozen wall clock", () => {
 	const directory = tempDir();
 	try {
 		const path = join(directory, "corrupt.json");
 		writeFileSync(`${path}.lock`, "", "utf8");
 		const old = new Date(Date.now() - 60_000);
 		utimesSync(`${path}.lock`, old, old);
-		assert.throws(
-			() => withFileLocks([path], () => assert.fail("must fail closed on malformed lock")),
-			/confirm no optimizer process is using it.*remove the lock file/i,
-		);
+		const persistenceUrl = new URL("../src/persistence.ts", import.meta.url).href;
+		const childScript = `
+			import assert from "node:assert/strict";
+			import { withFileLocks } from ${JSON.stringify(persistenceUrl)};
+			Date.now = () => 1_000;
+			assert.throws(
+				() => withFileLocks([${JSON.stringify(path)}], () => assert.fail("must fail closed on malformed lock")),
+				/confirm no optimizer process is using it.*remove the lock file/i,
+			);
+		`;
+		const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", childScript], {
+			encoding: "utf8", timeout: 5_000, windowsHide: true,
+		});
+		assert.ifError(child.error);
+		assert.equal(child.status, 0, child.stderr);
 		assert.equal(readFileSync(`${path}.lock`, "utf8"), "");
 	} finally {
 		rmSync(directory, { recursive: true, force: true });
@@ -641,6 +652,26 @@ test("corrupt archive expiry metadata fails closed without deleting the archive"
 		assert.equal(existsSync(join(dir, `${digest}.txt`)), true);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("invalid UTF-8 cannot turn an archive into replacement text or authorize cleanup", () => {
+	const directory = tempDir();
+	try {
+		const bytes = Buffer.from([0xff]);
+		const digest = createHash("sha256").update(bytes).digest("base64url");
+		writeFileSync(join(directory, `${digest}.txt`), bytes);
+		assert.equal(resolveTemporaryOutput(`sko:${digest}`, { directory }), undefined);
+		const id = saveTemporaryOutput("valid payload", { directory, now: 1_000 });
+		assert.ok(id);
+		const stem = join(directory, id.slice(4));
+		writeFileSync(`${stem}.meta.json`, Buffer.concat([
+			Buffer.from('{"version":1,"expiresAt":1000,"extra":"'), bytes, Buffer.from('"}'),
+		]));
+		assert.equal(cleanupTemporaryOutputs({ directory, now: 2_000 }), 0);
+		assert.equal(readFileSync(`${stem}.txt`, "utf8"), "valid payload");
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
 	}
 });
 

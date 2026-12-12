@@ -2,6 +2,17 @@
 
 All notable changes are documented here.
 
+## Unreleased
+
+- Target Pi 1.10.0. Qualify skill discovery and tool activation on that host, including optimizer search while an MCP namespace is connecting and codemode calls once its tools arrive.
+- Shorten the optional init prompt and topic directory. Ask the current model to choose topics by meaning across languages and keep distinguishing conditions in summaries. The compact index still works without init.
+- Keep contextual suggestions out of direct topic search matches. Report only populated topics when a search uses an unknown tag.
+- Keep the timeout for a contended file lock bounded across system clock changes.
+- Preserve exact skill and tool identifiers, including numbers and single letters. Searching for an active tool no longer activates a similarly named one.
+- Rank longer tasks by the combined evidence in the description and name. Cache lexical scores by term, skip unchanged history when counting savings and avoid constructing oversized lists for catalog pages.
+- Keep suggestions stable within a turn and exclude them from usage on replay. Recheck workspace trust before serving project skills and omit speculative suggestions on forced prompts.
+- Keep columnar results valid JSON, preserve diagnostics and respect recovery already provided by Pi or RTK. Reject malformed UTF-8 in loaded resources and saved output.
+
 ## 3.2.4 - 2026-12-11
 
 - Target Pi 1.9.1 and its Node.js 22.19 minimum. Optimize its native skills section once per request and preserve the model, codemode, MCP and preloaded worker sections. Use the host’s workspace trust decision for local configuration and profiles.

@@ -49,6 +49,12 @@ test("protected evidence and bounded context survive in the middle", () => {
 	assert.ok(!result.text.includes("step 150 ok"));
 });
 
+test("dollar-separated identifiers are one diagnostic candidate even in large generated output", () => {
+	const identifier = "A$".repeat(32_000);
+	const diagnostic = "Package$ParserException: malformed input";
+	assert.deepEqual(protectedEvidenceLines(`${identifier}\n${diagnostic}`), [diagnostic]);
+});
+
 test("giant ordinary line is capped in UTF-8 bytes", () => {
 	const giant = "🙂漢e\u0301".repeat(10_000);
 	const result = reduceOutput(`head\n${giant}\nERROR: tail`, {
@@ -133,6 +139,7 @@ test("isRtkSource detects RTK extension metadata without substring false positiv
 	assert.equal(isRtkSource("rtk", "", ""), true);
 	assert.equal(isRtkSource("skill-optimizer", "/x/pi-skill-optimizer/index.ts", ""), false);
 	assert.equal(isRtkSource("network", "", ""), false);
+	assert.equal(isRtkSource("portkey", "/plugins/portkey/index.ts", "npm:portkey"), false);
 });
 
 test("commandProgram resolves env assignments, wrappers, paths, and exe suffixes", () => {
@@ -151,6 +158,32 @@ test("isExcludedCommand matches configured dump programs", () => {
 	assert.equal(isExcludedCommand("grep -rn token src/", exclude), false);
 	assert.equal(isExcludedCommand("npm test", exclude), false);
 	assert.equal(isExcludedCommand("cat x", []), false);
+	assert.equal(isExcludedCommand('env LANG="en US" /bin/cat a', exclude), true);
+	assert.equal(isExcludedCommand("sudo -u nobody -- ls", exclude), true);
+	assert.equal(isExcludedCommand('& "C:\\Program Files\\Tree.exe" /a', exclude), true);
+	assert.equal(isExcludedCommand("printf '%s' cat", exclude), false);
+});
+
+test("standalone typed diagnostics and deprecations survive smart and model selection", () => {
+	const diagnostics = [
+		"TypeError: invalid value",
+		"IndexError: list index out of range",
+		"System.InvalidOperationException: state",
+		"(node:1234) [DEP1234] DeprecationWarning: older API",
+		"old endpoint is deprecated",
+	];
+	const original = ["head", "quiet\n".repeat(200), ...diagnostics, "quiet\n".repeat(200), "tail"].join("\n");
+	assert.deepEqual(protectedEvidenceLines(original), diagnostics);
+	const selected = validateExtractedOutput(original, "head\ntail");
+	assert.equal(selected.rejectionReason, "missing-protected-evidence");
+	assert.deepEqual(protectedEvidenceLines(selected.text), diagnostics);
+});
+
+test("project evidence patterns are honored by extraction as well as deterministic reduction", () => {
+	const original = `first\n${"ordinary\n".repeat(400)}DECISION 29\n${"ordinary\n".repeat(400)}last`;
+	const result = validateExtractedOutput(original, "first\nlast", { smartOptions: { patterns: [/^DECISION \d+$/g] } });
+	assert.equal(result.rejectionReason, "missing-protected-evidence");
+	assert.match(result.text, /^DECISION 29$/m);
 });
 
 test("protected evidence covers diagnostics and constraints without ordinary lines", () => {
@@ -298,6 +331,13 @@ test("columnar reduction is identity for invalid, heterogeneous, protected, and 
 	assert.equal(decodeColumnarJson('{"$format":"columnar-json-v1","rows":2,"keys":["a"],"columns":[[1]]}'), undefined);
 });
 
+test("columnar reduction checks custom evidence patterns on individual lines too", () => {
+	const rows = Array.from({ length: 100 }, (_, id) => ({ id, message: id === 45 ? "keep this" : "ordinary" }));
+	const text = JSON.stringify(rows, null, 2);
+	assert.equal(reduceJsonArrayColumnar(text).reduced, true);
+	assert.equal(reduceJsonArrayColumnar(text, { protectedPatterns: [/^\s*"message": "keep this"$/] }).reduced, false);
+});
+
 test("columnar reduction fails open when JSON number spelling is not losslessly representable", () => {
 	for (const number of ["9007199254740993", "1e400", "-0", "0.10000000000000001"]) {
 		const rows = Array.from({ length: 100 }, () => `  {"value":${number},"state":"ready"}`);
@@ -337,6 +377,7 @@ test("RTK coexistence requires per-result ownership evidence", () => {
 	assert.equal(shouldReduceToolResult({ ...base, toolName: "read", rtkHandled: true }), false);
 	assert.equal(shouldReduceToolResult({ ...base, toolName: "read", text: "[skill-optimizer: reduced]" }), false);
 	assert.equal(isKnownReducedOutput("[rtk: filtered output]"), true);
+	assert.equal(isKnownReducedOutput('const marker = "[skill-optimizer:smart; full=";'), false);
 });
 
 test("columnar reduction fails open for repeated and interleaved source keys", () => {

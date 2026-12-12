@@ -7,7 +7,7 @@ import test from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import captureCatalog from "../scripts/capture-catalog-extension.ts";
 
-test("Pi 1.0 before_agent_start captures and sanitizes the opt-in catalog once", () => {
+test("Pi's before_agent_start captures and sanitizes the opt-in catalog once", () => {
 	const outputPath = join(tmpdir(), `sko-capture-${randomUUID()}.json`);
 	const previousPath = process.env.PI_SKILL_OPTIMIZER_CORPUS_CAPTURE;
 	const previousSalt = process.env.PI_SKILL_OPTIMIZER_CORPUS_SALT;
@@ -22,7 +22,7 @@ test("Pi 1.0 before_agent_start captures and sanitizes the opt-in catalog once",
 			},
 		} as unknown as ExtensionAPI);
 		const beforeAgentStart = handlers.get("before_agent_start");
-		assert.ok(beforeAgentStart, "capture must use the Pi 1.0 event that exposes skill options");
+		assert.ok(beforeAgentStart, "capture must use the Pi event that exposes skill options");
 		beforeAgentStart({ systemPromptOptions: { skills: [{
 			name: "fixture-triage",
 			description: "Triage a reproducible issue.",

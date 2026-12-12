@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import {
@@ -43,13 +44,6 @@ export interface SkillRegistry {
 	locateExact(name: string): SkillLocationAction;
 }
 
-interface RegistryRecord {
-	name: string;
-	description: string;
-	filePath: string;
-	baseDir: string;
-}
-
 function containedPath(baseDir: string, filePath: string): string {
 	const absoluteBase = resolve(baseDir);
 	const candidate = resolve(isAbsolute(filePath) ? filePath : resolve(baseDir, filePath));
@@ -74,7 +68,7 @@ export function createSkillRegistry(
 ): SkillRegistry {
 	const maxResourceBytes = Math.max(1, Math.trunc(options.maxResourceBytes ?? 1_048_576));
 	if (!Number.isSafeInteger(maxResourceBytes)) throw new RangeError("Skill resource byte cap must be finite");
-	const records = new Map<string, RegistryRecord>();
+	const records = new Map<string, SkillRegistryInput>();
 	for (const input of inputs) {
 		const name = input.name.trim();
 		if (!name) throw new TypeError("Skill registry names must be non-empty");
@@ -91,12 +85,12 @@ export function createSkillRegistry(
 		description: record.description,
 		location: "",
 	})));
-	const getRecord = (name: string): RegistryRecord => {
+	const getRecord = (name: string): SkillRegistryInput => {
 		const record = records.get(name);
 		if (!record) throw new RangeError(`Unknown skill name: ${name}`);
 		return record;
 	};
-	const resolveRecord = (record: RegistryRecord): string => containedPath(record.baseDir, record.filePath);
+	const resolveRecord = (record: SkillRegistryInput): string => containedPath(record.baseDir, record.filePath);
 	const readBounded = (location: string): string => {
 		const fd = openSync(location, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
 		try {
@@ -110,7 +104,11 @@ export function createSkillRegistry(
 			while (size <= maxResourceBytes) {
 				// One extra byte distinguishes a file exactly at the limit from growth after fstat.
 				const count = readSync(fd, buffer, 0, Math.min(buffer.length, maxResourceBytes + 1 - size), null);
-				if (count === 0) return Buffer.concat(chunks, size).toString("utf8");
+				if (count === 0) {
+					const bytes = Buffer.concat(chunks, size);
+					if (!isUtf8(bytes)) throw new TypeError("Skill resource must be valid UTF-8 text");
+					return bytes.toString("utf8");
+				}
 				chunks.push(Buffer.from(buffer.subarray(0, count)));
 				size += count;
 			}

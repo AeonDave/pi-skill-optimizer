@@ -18,6 +18,19 @@ interface RequestEnvelope {
 	context?: unknown;
 }
 
+export const PREFETCH_MARKER = "<!--skill-optimizer:prefetch:v2-->";
+const PREFETCH_SEPARATOR = `\n${PREFETCH_MARKER}\n`;
+
+// Only a complete renderSkillPrefetch suffix belongs to the optimizer. Quoted
+// markers, partial XML and any following human text remain part of the task.
+const PREFETCH_FRAME = /^<skill_prefetch catalog_sha256="[a-f0-9]{64}">\n  <skill_resolver>[^<]+<\/skill_resolver>\n(?:  <skill>\n    <name>[^<]+<\/name>\n(?:    <description>[^<]*<\/description>\n)?  <\/skill>\n)+<\/skill_prefetch>$/;
+
+function withoutPrefetch(value: string): string {
+	if (!value.endsWith("\n</skill_prefetch>")) return value;
+	const start = value.lastIndexOf(PREFETCH_SEPARATOR);
+	return start > 0 && PREFETCH_FRAME.test(value.slice(start + PREFETCH_SEPARATOR.length)) ? value.slice(0, start) : value;
+}
+
 const TEXT_MESSAGE_ROLES = new Set(["user", "assistant"]);
 const TEXT_BLOCK_TYPES = new Set(["text", "input_text", "output_text", "message"]);
 const NON_HUMAN_BLOCK_TYPES = new Set([
@@ -26,6 +39,7 @@ const NON_HUMAN_BLOCK_TYPES = new Set([
 	"function_call",
 	"function_call_output",
 	"function_response",
+	"function_result",
 	"computer_call_output",
 	"item_reference",
 	"context",
@@ -60,7 +74,7 @@ function addToolName(used: Set<string>, value: unknown): void {
 }
 
 function collectToolCalls(record: Record<string, unknown>, used: Set<string>): void {
-	if (record.type === "tool_use" || record.type === "tool_call" || record.type === "function_call") {
+	if (record.type === "toolCall" || record.type === "tool_use" || record.type === "tool_call" || record.type === "function_call") {
 		addToolName(used, record.name);
 	}
 	for (const key of ["function_call", "functionCall"] as const) {
@@ -77,11 +91,15 @@ function collectToolCalls(record: Record<string, unknown>, used: Set<string>): v
 	}
 }
 
-function appendText(value: string, text: string[], allowText: boolean): void {
-	if (allowText && value.trim() && !isInjectedContextText(value)) text.push(value);
+function appendText(value: string, text: string[], role: string | undefined): void {
+	if (role && TEXT_MESSAGE_ROLES.has(role) && value.trim() && !isInjectedContextText(value)) {
+		text.push(role === "user" ? withoutPrefetch(value) : value);
+	}
 }
 
-function isNonHumanContentRecord(record: Record<string, unknown>, type?: string): boolean {
+function skipContent(record: Record<string, unknown>, type: string | undefined, role: string | undefined): boolean {
+	if (record.thought === true) return true;
+	if (role === "user" && (type === "output_text" || (record.role !== undefined && record.role !== role))) return true;
 	const isToolPayload = type !== undefined && (
 		NON_HUMAN_BLOCK_TYPES.has(type)
 		|| type.endsWith("_call_output")
@@ -95,13 +113,13 @@ function isNonHumanContentRecord(record: Record<string, unknown>, type?: string)
 		|| record.tool_result !== undefined;
 }
 
-function collectContent(value: unknown, text: string[], used: Set<string>, allowText: boolean): void {
+function collectContent(value: unknown, text: string[], used: Set<string>, role: string | undefined): void {
 	if (typeof value === "string") {
-		appendText(value, text, allowText);
+		appendText(value, text, role);
 		return;
 	}
 	if (Array.isArray(value)) {
-		for (const item of value) collectContent(item, text, used, allowText);
+		for (const item of value) collectContent(item, text, used, role);
 		return;
 	}
 	const record = asRecord(value);
@@ -109,20 +127,22 @@ function collectContent(value: unknown, text: string[], used: Set<string>, allow
 	collectToolCalls(record, used);
 
 	const type = typeof record.type === "string" ? record.type.toLowerCase() : undefined;
-	if (isNonHumanContentRecord(record, type)) return;
+	if (skipContent(record, type, role)) return;
 
 	// Typed provider blocks are allowlisted. An untyped `{ text }` is the
 	// canonical Gemini text part; message wrappers may contain content/parts.
-	if ((type === undefined || TEXT_BLOCK_TYPES.has(type)) && typeof record.text === "string") {
-		appendText(record.text, text, allowText);
-	}
-	if (type === undefined || type === "message") {
-		if (record.content !== undefined) collectContent(record.content, text, used, allowText);
-		if (record.parts !== undefined) collectContent(record.parts, text, used, allowText);
+	if ((type === undefined || type === "message") && (record.content !== undefined || record.parts !== undefined)) {
+		if (record.content !== undefined) collectContent(record.content, text, used, role);
+		if (record.parts !== undefined) collectContent(record.parts, text, used, role);
+	} else if ((type === undefined || TEXT_BLOCK_TYPES.has(type)) && typeof record.text === "string") {
+		appendText(record.text, text, role);
 	}
 }
 
 function messageRole(record: Record<string, unknown>, fallback?: string): string | undefined {
+	// A user transport role also carries tool replies, image metadata and future provider items.
+	if (record.role === "user" && record.type !== undefined && record.type !== "user_input"
+		&& record.type !== "message" && record.type !== "text" && record.type !== "input_text") return undefined;
 	if (typeof record.role === "string" && record.role) return record.role === "model" ? "assistant" : record.role;
 	// Google Interactions and Responses use typed input items, including model and tool steps.
 	if (record.type === "model_output") return "assistant";
@@ -146,22 +166,17 @@ function collectItem(
 	messages: NormalizedMessage[],
 	usedToolNames: Set<string>,
 ): void {
-	if (typeof value === "string") {
-		if (fallbackRole && value.trim()) messages.push({ role: fallbackRole, text: value });
-		return;
-	}
-	const record = asRecord(value);
+	const record: Record<string, unknown> | undefined = typeof value === "string" ? { text: value } : asRecord(value);
 	if (!record) return;
 	const fragments: string[] = [];
 	collectToolCalls(record, usedToolNames);
 	const type = typeof record.type === "string" ? record.type.toLowerCase() : undefined;
-	if (isNonHumanContentRecord(record, type)) return;
 	const role = messageRole(record, fallbackRole);
-	const allowText = role !== undefined && TEXT_MESSAGE_ROLES.has(role);
-	if (record.content !== undefined) collectContent(record.content, fragments, usedToolNames, allowText);
-	if (record.parts !== undefined) collectContent(record.parts, fragments, usedToolNames, allowText);
+	if (skipContent(record, type, role)) return;
+	if (record.content !== undefined) collectContent(record.content, fragments, usedToolNames, role);
+	if (record.parts !== undefined) collectContent(record.parts, fragments, usedToolNames, role);
 	if (record.content === undefined && record.parts === undefined && typeof record.text === "string") {
-		appendText(record.text, fragments, allowText);
+		appendText(record.text, fragments, role);
 	}
 	const text = fragments.join(" ");
 	if (role && text.trim()) {
@@ -200,28 +215,43 @@ export function normalizeRequest(payload: unknown): NormalizedRequest {
 	return { messages, usedToolNames };
 }
 
+/** A pasted block often separates the task title from the actual question. */
+function boundedQuery(text: string, limit: number): string {
+	if (text.length <= limit) return text;
+	// Reserve the separator, then discard split identifiers at both cuts.
+	let head = Math.floor(limit / 2);
+	let tail = text.length - (limit - head - 1);
+	while (head > 0 && !/\s/u.test(text[head])) head--;
+	while (tail < text.length && !/\s/u.test(text[tail - 1])) tail++;
+	const first = text.slice(0, head).trimEnd();
+	const last = text.slice(tail).trimStart();
+	if (first || last) return first && last ? `${first} ${last}` : first || last;
+	// For unsegmented text or very small explicit limits keep a Unicode-safe prefix.
+	return text.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "");
+}
+
 /** Build the routing query from the latest genuine human turn only. */
 export function extractRequestQuery(request: NormalizedRequest, maxChars = 2000): string {
-	if (maxChars <= 0) return "";
+	const limit = Math.floor(maxChars);
+	if (!(limit > 0)) return "";
 	for (let index = request.messages.length - 1; index >= 0; index--) {
 		const message = request.messages[index];
-		if (message.role === "user" && !isInjectedContextText(message.text)) return message.text.slice(0, maxChars);
+		if (message.role === "user" && !isInjectedContextText(message.text)) return boundedQuery(message.text, limit);
 	}
 	return "";
 }
 
-function containsMarker(value: unknown, marker: string, seen = new WeakSet<object>()): boolean {
-	if (typeof value === "string") return value.includes(marker);
-	if (!value || typeof value !== "object" || seen.has(value)) return false;
-	seen.add(value);
-	if (Array.isArray(value)) return value.some((item) => containsMarker(item, marker, seen));
-	return Object.values(value as Record<string, unknown>).some((item) => containsMarker(item, marker, seen));
-}
-
+// Undefined means keep looking. Identity means this target already owns the marker,
+// so the caller must stop here without cloning it or touching an earlier turn.
 function appendedText(value: string, appendix: string, marker?: string): string | undefined {
-	if (!value.trim() || isInjectedContextText(value) || (marker && value.includes(marker))) return undefined;
-	const addition = marker && !appendix.includes(marker) ? `${marker}\n${appendix}` : appendix;
-	return `${value}${value.endsWith("\n") ? "" : "\n"}${addition}`;
+	if (!value.trim() || isInjectedContextText(value)) return undefined;
+	if (marker && value.includes(marker)) return value;
+	if (marker && !appendix.includes(marker)) {
+		// Own this separator so a replay preserves any original final newline in the usage key.
+		if (marker === PREFETCH_MARKER) return value + PREFETCH_SEPARATOR + appendix;
+		appendix = `${marker}\n${appendix}`;
+	}
+	return `${value}${value.endsWith("\n") ? "" : "\n"}${appendix}`;
 }
 
 function appendToContent(value: unknown, appendix: string, marker?: string): unknown | undefined {
@@ -230,6 +260,7 @@ function appendToContent(value: unknown, appendix: string, marker?: string): unk
 		for (let i = value.length - 1; i >= 0; i--) {
 			const updated = appendToContent(value[i], appendix, marker);
 			if (updated === undefined) continue;
+			if (updated === value[i]) return value;
 			const next = value.slice();
 			next[i] = updated;
 			return next;
@@ -239,10 +270,11 @@ function appendToContent(value: unknown, appendix: string, marker?: string): unk
 	const record = asRecord(value);
 	if (!record) return undefined;
 	const type = typeof record.type === "string" ? record.type.toLowerCase() : undefined;
-	if (isNonHumanContentRecord(record, type)) return undefined;
-	if (type !== undefined && type !== "text" && type !== "input_text") return undefined;
+	if (type === "message" || type === undefined) return appendToMessage(record, "user", appendix, marker);
+	if ((type !== "text" && type !== "input_text") || skipContent(record, type, "user")) return undefined;
 	if (typeof record.text !== "string") return undefined;
 	const text = appendedText(record.text, appendix, marker);
+	if (text === record.text) return record;
 	return text === undefined ? undefined : { ...record, text };
 }
 
@@ -255,23 +287,26 @@ function appendToMessage(value: unknown, fallbackRole: string | undefined, appen
 	const role = messageRole(record, fallbackRole);
 	if (role !== "user") return undefined;
 	const type = typeof record.type === "string" ? record.type.toLowerCase() : undefined;
-	if (isNonHumanContentRecord(record, type)) return undefined;
+	if (skipContent(record, type, role)) return undefined;
 	for (const key of ["parts", "content"] as const) {
 		if (record[key] === undefined) continue;
 		const updated = appendToContent(record[key], appendix, marker);
+		if (updated === record[key]) return record;
 		if (updated !== undefined) return { ...record, [key]: updated };
 	}
-	if (typeof record.text === "string") {
+	if (record.parts === undefined && record.content === undefined && typeof record.text === "string") {
 		const text = appendedText(record.text, appendix, marker);
+		if (text === record.text) return record;
 		if (text !== undefined) return { ...record, text };
 	}
 	return undefined;
 }
 
-function appendToItems(items: readonly unknown[], fallbackRole: string | undefined, appendix: string, marker?: string): unknown[] | undefined {
+function appendToItems(items: readonly unknown[], fallbackRole: string | undefined, appendix: string, marker?: string): readonly unknown[] | undefined {
 	for (let i = items.length - 1; i >= 0; i--) {
 		const updated = appendToMessage(items[i], fallbackRole, appendix, marker);
 		if (updated === undefined) continue;
+		if (updated === items[i]) return items;
 		const next = items.slice();
 		next[i] = updated;
 		return next;
@@ -286,25 +321,25 @@ function appendToItems(items: readonly unknown[], fallbackRole: string | undefin
  * targets. Returns the original reference when no target exists or marker is present.
  */
 export function appendToLatestHumanInput(payload: unknown, appendix: string, marker?: string): unknown {
-	if (!appendix || (marker && containsMarker(payload, marker))) return payload;
+	if (!appendix) return payload;
 	if (Array.isArray(payload)) return appendToItems(payload, undefined, appendix, marker) ?? payload;
 	const envelope = asRecord(payload);
 	if (!envelope) return payload;
 
 	if (Array.isArray(envelope.contents)) {
 		const contents = appendToItems(envelope.contents, undefined, appendix, marker);
-		if (contents) return { ...envelope, contents };
+		if (contents) return contents === envelope.contents ? payload : { ...envelope, contents };
 	}
 	if (Array.isArray(envelope.input)) {
 		const input = appendToItems(envelope.input, "user", appendix, marker);
-		if (input) return { ...envelope, input };
+		if (input) return input === envelope.input ? payload : { ...envelope, input };
 	} else if (typeof envelope.input === "string") {
 		const input = appendedText(envelope.input, appendix, marker);
-		if (input !== undefined) return { ...envelope, input };
+		if (input !== undefined) return input === envelope.input ? payload : { ...envelope, input };
 	}
 	if (Array.isArray(envelope.messages)) {
 		const messages = appendToItems(envelope.messages, undefined, appendix, marker);
-		if (messages) return { ...envelope, messages };
+		if (messages) return messages === envelope.messages ? payload : { ...envelope, messages };
 	}
 	if (envelope.context !== undefined) {
 		const context = appendToLatestHumanInput(envelope.context, appendix, marker);

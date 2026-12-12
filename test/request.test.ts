@@ -1,6 +1,37 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { appendToLatestHumanInput, extractRequestQuery, normalizeRequest } from "../src/request.ts";
+import { planSkillPrefetch, renderSkillPrefetch } from "../src/skills.ts";
+
+test("replaying a generated prefetch leaves the human query intact across transports", () => {
+	const task = "Check alpha.\n";
+	const suggestion = renderSkillPrefetch(planSkillPrefetch([
+		{ name: "beta", description: "Use beta.\nDetails <here>.", location: "" },
+	], "beta"));
+	assert.ok(suggestion);
+	const marker = "<!--skill-optimizer:prefetch:v2-->";
+	for (const payload of [
+		{ input: task },
+		{ input: [task] },
+		{ messages: [{ role: "user", content: task }] },
+		{ messages: [{ role: "user", content: [{ type: "text", text: task }, { type: "image" }] }] },
+		{ input: [{ role: "user", content: [{ type: "input_text", text: task }] }] },
+		{ contents: [{ role: "user", parts: [{ text: task }] }] },
+	]) {
+		const replay = appendToLatestHumanInput(payload, suggestion, marker);
+		assert.notEqual(replay, payload);
+		assert.equal(extractRequestQuery(normalizeRequest(replay)), task);
+	}
+	for (const text of [
+		`${task}${marker}\nplease use beta`,
+		`${task}${marker}\n${suggestion}\nplease use beta`,
+		`${task}${marker}\n${suggestion.replace(/[0-9a-f]{64}/, "invalid")}`,
+		`${task}${marker}\n${suggestion.replace("</skill>", "please use beta")}`,
+		`${task}${suggestion}`,
+	]) {
+		assert.equal(extractRequestQuery(normalizeRequest({ input: text })), text);
+	}
+});
 
 test("normalizes Anthropic text and tool-use history", () => {
 	const request = normalizeRequest({
@@ -57,6 +88,22 @@ test("handles string input, empty arrays, multimodal input, and query limits", (
 	assert.equal(extractRequestQuery(empty), "");
 	assert.equal(extractRequestQuery(normalizeRequest({ input: [{ role: "user", content: [{ type: "input_image" }] }] })), "");
 	assert.equal(extractRequestQuery(normalizeRequest({ input: "abcdefgh" }), 4), "abcd");
+});
+
+test("long prompts retain the actual question after pasted context within a complete-word budget", () => {
+	const task = "Inspect alpha. " + "x".repeat(4_000) + " Please verify invoice audit.";
+	for (const payload of [
+		{ messages: [{ role: "user", content: task }, { role: "tool", content: "ignore" }] },
+		{ input: [{ role: "user", content: [{ type: "input_text", text: task }] }, { type: "function_call_output", output: "ignore" }] },
+		{ contents: [{ role: "user", parts: [{ text: task }, { functionResponse: { text: "ignore" } }] }] },
+	]) {
+		const normalized = normalizeRequest(payload);
+		assert.equal(extractRequestQuery(normalized), "Inspect alpha. Please verify invoice audit.");
+		assert.equal(extractRequestQuery(normalized, 33), "Inspect alpha. invoice audit.");
+	}
+	const clipped = extractRequestQuery(normalizeRequest({ input: "a😀".repeat(2000) }), 2);
+	assert.ok(clipped.length <= 2 && clipped.isWellFormed());
+	assert.deepEqual(normalizeRequest({ input: "Current clock: placeholder" }).messages, []);
 });
 
 test("excludes Anthropic tool results and injected context from the ranking query", () => {
@@ -211,18 +258,88 @@ test("Google Interactions model outputs and tool steps cannot become human input
 	assert.deepEqual(next.input.slice(1), steps.slice(1));
 });
 
+test("Pi native toolCall blocks contribute usage and synthetic results cannot become intent", () => {
+	const human = { role: "user", content: "issue summary" };
+	const call = { role: "assistant", content: [{ type: "toolCall", name: "fetch", arguments: {} }] };
+	const results = [
+		{ role: "user", type: "function_result", text: "hidden lookup" },
+		{ role: "user", content: [{ type: "function_result", content: "hidden lookup" }] },
+		{ role: "user", type: "image", text: "hidden image label" },
+		{ role: "user", type: "future_step", content: "unclassified metadata" },
+	];
+	const payload = { input: [human, call, ...results] };
+	const normalized = normalizeRequest(payload);
+	assert.deepEqual(normalized.messages, [{ role: "user", text: human.content }]);
+	assert.deepEqual([...normalized.usedToolNames], ["fetch"]);
+	const next = appendToLatestHumanInput(payload, "metadata") as typeof payload;
+	assert.equal(next.input[0].content, "issue summary\nmetadata");
+	assert.deepEqual(next.input.slice(1), payload.input.slice(1));
+});
+
 test("appendToLatestHumanInput returns identity without genuine human text", () => {
 	const payload = { messages: [{ role: "tool", content: "output" }] };
 	assert.equal(appendToLatestHumanInput(payload, "overlay"), payload);
 	assert.equal(appendToLatestHumanInput(payload, ""), payload);
 });
 
-test("appendToLatestHumanInput returns identity when the marker already exists elsewhere in the payload", () => {
-	const payload = {
-		messages: [
-			{ role: "user", content: "human task" },
-			{ role: "assistant", content: "cached <!--skill-optimizer:auto:v2--> context" },
-		],
-	};
-	assert.equal(appendToLatestHumanInput(payload, "overlay", "<!--skill-optimizer:auto:v2-->"), payload);
+test("routing and appending agree on human text inside mixed message parts", () => {
+	const task = { type: "message", content: [{ type: "input_text", text: "current task" }] };
+	const foreign = [
+		{ type: "output_text", text: "model output" },
+		{ type: "message", role: "assistant", content: "model answer" },
+		{ text: "model thought", thought: true },
+	];
+	const payload = { input: [
+		{ role: "user", content: "earlier" },
+		{ role: "assistant", content: [{ type: "output_text", text: "reply" }] },
+		{ role: "user", content: [task, ...foreign] },
+	] };
+	const normalized = normalizeRequest(payload);
+	assert.equal(extractRequestQuery(normalized), "current task");
+	assert.deepEqual(normalized.messages[1], { role: "assistant", text: "reply" });
+	const next = appendToLatestHumanInput(payload, "overlay") as typeof payload;
+	assert.equal(next.input[0], payload.input[0]);
+	assert.deepEqual(next.input[2].content, [
+		{ ...task, content: [{ type: "input_text", text: "current task\noverlay" }] },
+		...foreign,
+	]);
+});
+
+test("only the latest human input can suppress its own overlay", () => {
+	const marker = "<!--skill-optimizer:prefetch:v2-->";
+	const before = { role: "user", content: "earlier task" };
+	const latest = { role: "user", content: [{ type: "text", text: "latest" }] };
+	for (const other of [
+		{ role: "assistant", content: marker },
+		{ role: "tool", content: marker },
+		{ role: "user", content: [{ type: "tool_result", content: marker }] },
+		{ role: "user", content: [{ type: "image", metadata: { description: marker } }] },
+		{ role: "custom", content: marker },
+	]) {
+		const payload = { messages: [before, latest, other] };
+		const result = appendToLatestHumanInput(payload, "overlay", marker) as typeof payload;
+		assert.equal(result.messages[0], before);
+		assert.equal(result.messages[2], other);
+		assert.equal((result.messages[1] as typeof latest).content[0].text, `latest\n${marker}\noverlay`);
+		assert.equal(appendToLatestHumanInput(result, "overlay", marker), result, "no re-append to older turns");
+	}
+	const older = { role: "user", content: `old\n${marker}\noverlay` };
+	const payload = { messages: [older, latest] };
+	const result = appendToLatestHumanInput(payload, "overlay", marker) as typeof payload;
+	assert.equal(result.messages[0], older);
+	assert.notEqual(result.messages[1], latest);
+});
+
+test("provider branches stop at a decorated user turn on the second pass", () => {
+	const marker = "<mark>";
+	for (const payload of [
+		{ contents: [{ role: "user", parts: [{ text: "one" }, { text: "two" }] }] },
+		{ input: "question" },
+		{ input: [{ role: "user", content: "old" }, { type: "input_text", text: "question" }] },
+		{ context: { messages: [{ role: "user", content: "question" }] } },
+	]) {
+		const once = appendToLatestHumanInput(payload, "overlay", marker);
+		assert.notEqual(once, payload);
+		assert.equal(appendToLatestHumanInput(once, "overlay", marker), once);
+	}
 });

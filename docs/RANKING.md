@@ -4,8 +4,12 @@
 
 ## Discovery has two profile modes
 
-With current v1 `profile.catalog` metadata, discovery is LLM-led from a compact,
-fixed 38-tag directory. Init supplies one source-bound card per skill (a
+An installation without init uses a compact index of all eligible names, local
+text search and exact loading. No setup call is needed. The model may recognize
+a match across languages in the index, but local search relies on shared terms.
+
+With current v1 `profile.catalog` metadata, the model chooses from the populated
+topics in a fixed 38-tag vocabulary. Init supplies one source-bound card per skill (a
 distinguishing sentence of at most 200 characters plus canonical tags); the host,
 not the model, binds each card to the exact source-description hash. Missing or
 stale cards remain available under `unclassified`, with a summary derived from
@@ -33,10 +37,16 @@ The tag vocabulary is deliberately coarse. `discipline` is for evidence-preservi
 reading, persistence, verification, safe judgment and related execution habits;
 `other` is the honest inspection bucket when no supported topic tag fits, not a
 reason to force a superficially similar category. It is distinct from
-`unclassified`, which means the host has no current valid card. The model is expected to interpret
-the task in its language, but multilingual discovery quality has not been
-measured. There are no per-language query keys, embedding calls, or hidden
-per-turn model requests; init is explicit provider work. An explicit free-text
+`unclassified`, which means the host has no current valid card. A tag-only
+browse returns the selected topics. To inspect missing cards directly, browse
+`unclassified` or load a known name.
+
+The directory asks the main model to choose a topic by meaning for each part
+of a request, in any language. There are no per-language keys, embeddings or
+background model requests. Browsing can add a round trip. See the [small live
+trial](../BENCHMARK.md#multilingual-discovery-with-and-without-init).
+
+An explicit free-text
 `skill_search` query with tags orders the tag-filtered bucket: matched bucket
 cards first in the ranker's order, then the bucket's remaining cards in canonical
 order, and only then cards from outside the bucket that the ranker matched, as an
@@ -45,9 +55,10 @@ overall top 3 moves into that head at its rank position and is marked
 `rescue: true`, at most three are promoted, and every later outsider stays
 behind the complete bucket. The bucket keeps its priority and membership, facets
 and counts stay bucket-only, and cursors still page the complete result. A tag
-choice therefore never hides a card whose source description clearly matches,
-which preserves multilingual results with little or no term overlap. Without tags, a query retains local BM25F lexical
-filtering/ranking over original descriptions. Catalog pagination itself never
+choice keeps the whole topic available even when query and description share
+no vocabulary. Without tags, a query uses local BM25F ranking over original
+descriptions. Only direct matches qualify for lexical rescue. An activity shared
+with a supporting skill is insufficient. Catalog pagination itself never
 matches text: `orderedNames` is the single lexical source, so a query whose
 supplied ordering contains no eligible card yields `total: 0` instead of a
 fabricated ranking.
@@ -72,21 +83,22 @@ and a larger bucket still paginates through its cursor. Browsing is an optional
 extra request: it can cost more bytes than it saves when the model pages
 repeatedly.
 
-Profiles without current v1 catalog metadata—including v5 profiles—retain the
-compatible local lexical router until the user explicitly runs init. In this
+Without current v1 catalog metadata, including on a fresh install, AUTO uses
+the local lexical router until the user explicitly runs init. In this
 path the job is to find a few useful entries in a known skill catalog before
 the model starts work. AUTO's hybrid is deterministic and provider-free, but
 that does not make lexical retrieval universally better than embeddings or
 prove that its weights are optimal.
 
-The no-card compatibility pipeline is:
+The compact index works as follows.
 
 1. Normalize the latest genuine human text and expand catalog-supported aliases.
 2. Score names, short intents, full descriptions and optional profile queries with
    field-weighted BM25F. Compact display text is not the only searchable text.
 3. Add token-bounded name/example matches and bounded name/alias typo candidates.
-4. Combine the rankings with weighted reciprocal-rank fusion (RRF). Decayed usage
-   can reinforce an already relevant candidate, not invent relevance.
+4. For short queries, combine the rankings with weighted reciprocal-rank fusion
+   (RRF). For longer tasks, keep the magnitude of the BM25F score and add bounded
+   evidence for matching names, typos and usage. Usage alone never qualifies a candidate.
 5. Apply negative hints and a small cluster-diversity adjustment, then select
    within adaptive count and character budgets. Explicitly protected skills have
    their own guarantee; they can exceed ordinary prefetch budgets.
@@ -99,12 +111,23 @@ such as Vietnamese `ăn` remain searchable. Exact-name evidence comes from the n
 name (12), all skill-name tokens (8), or an exact profile phrase (7). Alias
 expansion contributes lexical retrieval evidence but is not itself promoted to
 that exact-match channel; this avoids giving short ambiguous aliases the same
-weight as a direct name request.
+weight as a direct name request. The exact channel preserves single letters and
+numeric qualifiers such as the R in `r-testing` or the 2 in `build-2`.
+
+An exact registered name wins a direct lookup. In a task with more than six
+distinct lexical terms, a name or example embedded in prose adds at most two
+points. A word like “report” can otherwise outweigh several specific matches
+in a specialist's description. The threshold is a heuristic. Confidence and
+scores compare candidates within one search and are not calibrated probabilities.
+
+For these longer tasks, if at least 60% of the distinct terms occur in the
+catalog or its aliases, automatic prefetch uses the configured minimum count.
+Otherwise near ties can add several weak matches to every prompt. The count
+does not limit explicit search. See the [relevance and size measurements](../BENCHMARK.md#retrieval-on-public-skill-descriptions).
 
 The stable all-name index is separate from this ranking. A miss in prefetch does
-not remove a skill from the library or its exact resolver. This all-name floor
-and the prefetch overlay are compatibility behavior, not the v6 directory-mode
-contract.
+not remove a skill from the library or its exact resolver. In directory mode
+the model browses topics instead of receiving this index and prefetch overlay.
 
 ## Contextual and behavioral skills
 
@@ -117,7 +140,7 @@ An optional, name-owned `activation` entry in the profile records two tags:
   `software-review`, `docs-write`, or `research`.
 
 Explicit `/skill-optimizer init` may retain or regenerate these from each skill's
-description. They are used by the no-card compatibility router only. The fixed
+description. Only the compact index uses them for contextual suggestions. The fixed
 activity vocabulary works across init batches; old profile fields are preserved
 when a migration batch fails for an unchanged source. Init uses the selected
 model and can incur cost; it is never run automatically.

@@ -1,5 +1,4 @@
 export type QueryAliasMap = ReadonlyMap<string, readonly string[]>;
-export type AliasRecord = Record<string, string[]>;
 
 // Static, reviewed vocabulary only. Catalog filtering below prevents an alias
 // from adding terms that do not exist in the active catalog.
@@ -62,29 +61,10 @@ function normalizeToken(value: string): string {
 		.replace(/^-+|-+$/g, "");
 }
 
-export function normalizeAliasRecord(value: unknown): AliasRecord {
-	if (!value || typeof value !== "object" || Array.isArray(value)) return {};
-	const out: AliasRecord = {};
-	for (const [rawSource, rawTargets] of Object.entries(value)) {
-		const source = normalizeToken(rawSource);
-		if (!source || !Array.isArray(rawTargets)) continue;
-		const targets = [...new Set(rawTargets
-			.filter((target): target is string => typeof target === "string")
-			.map(normalizeToken)
-			.filter((target) => target && target !== source && !OVERBROAD_TARGETS.has(target)))];
-		if (targets.length > 0) out[source] = targets;
-	}
-	return out;
-}
-
 /** Build an immutable alias view scoped to one catalog. */
-export function buildCatalogAliases(
-	hasTerm: (term: string) => boolean,
-	extraCandidates: AliasRecord = {},
-): QueryAliasMap {
-	const candidates = { ...CANDIDATE_QUERY_ALIASES, ...normalizeAliasRecord(extraCandidates) };
+export function buildCatalogAliases(hasTerm: (term: string) => boolean): QueryAliasMap {
 	const aliases = new Map<string, readonly string[]>();
-	for (const [source, rawTargets] of Object.entries(candidates)) {
+	for (const [source, rawTargets] of Object.entries(CANDIDATE_QUERY_ALIASES)) {
 		const targets = [...new Set(rawTargets
 			.map(normalizeToken)
 			.filter((target) => target && !OVERBROAD_TARGETS.has(target) && hasTerm(target)))];

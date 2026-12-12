@@ -9,6 +9,7 @@ import {
 	optimizeSkillCatalog,
 	parseSkills,
 	planSkillPrefetch,
+	rankSkillNames,
 	renderSkillPrefetch,
 	renderStableSkillCatalog,
 	searchSkillCatalog,
@@ -63,6 +64,13 @@ test("the English article an cannot supply lexical evidence for unrelated prose"
 	assert.equal(exact.items[0]?.confidence, 1);
 	const multilingual = [skill("rice-menu", "Món ăn Việt Nam.")];
 	assert.equal(searchSkillCatalog(multilingual, "ăn cơm").items[0]?.name, "rice-menu");
+});
+
+test("compact intents keep framework names, dotted versions and paths intact", () => {
+	assert.equal(compactDescription("Node.js 22.19 support. Other facts. Use when debugging packages.", 100),
+		"Node.js 22.19 support. Use when debugging packages.");
+	assert.equal(compactDescription("Manage .NET 9.0 services. Extra text.", 100), "Manage .NET 9.0 services.");
+	assert.equal(compactDescription("Check .github/workflows/test.yml. Other details.", 100), "Check .github/workflows/test.yml.");
 });
 
 test("compacted descriptions never split an astral character at the budget boundary", () => {
@@ -161,7 +169,65 @@ test("BM25F and exact-name signals select the specialist", () => {
 	assert.ok(plan.ranked[0].reasons.includes("lexical"));
 });
 
+test("a name in task prose cannot drown out the matching description or imply a direct lookup", () => {
+	const catalog = [
+		skill("perf-guide", "Trace latency percentiles in production metrics for slow endpoints."),
+		...["service", "report", "page", "request", "dashboard", "monitor", "alert"].map((name) => skill(name, "Other topic.")),
+	];
+	const query = "Investigate slow production service endpoints using latency percentiles and trace metrics then report in the dashboard";
+	const options = { usagePrior: { service: 100 }, minTopK: 1, targetTopK: 1, maxTopK: 1 };
+	assert.deepEqual(planSkillPrefetch(catalog, query, options).selectedNames, ["perf-guide"]);
+	const page = searchSkillCatalog(catalog, query, options);
+	assert.equal(page.items[0].name, "perf-guide");
+	assert.ok(page.items.slice(1).every((item) => item.confidence < 0.95));
+	assert.equal(searchSkillCatalog(catalog, "service", options).items[0].confidence, 1);
+});
+
+test("well-covered task prose keeps automatic suggestions small without shrinking explicit search", () => {
+	const catalog = Array.from({ length: 10 }, (_, i) =>
+		skill(`playbook-${i}`, "Trace production latency using percentile metrics for slow endpoints."));
+	const query = "Trace slow production endpoints using percentile latency metrics";
+	const options = { minTopK: 3, targetTopK: 5, maxTopK: 8 };
+	const plan = planSkillPrefetch(catalog, query, options);
+	assert.equal(plan.selected.length, 3);
+	assert.equal(plan.ranked.length, catalog.length);
+	assert.equal(searchSkillCatalog(catalog, query, options).total, catalog.length);
+	assert.equal(planSkillPrefetch(catalog, query, { ...options, minTopK: 4 }).selected.length, 4);
+});
+
+test("exact identity retains single letters, stopwords and numeric qualifiers without making them lexical noise", () => {
+	const catalog = ["c", "it", "文", "c-testing", "r-testing", "build-1", "build-2", "check-in", "check-out"]
+		.map((name) => skill(name, "A catalog fixture."));
+	for (const [query, expected] of [["R testing", "r-testing"], ["Use build-2", "build-2"], ["check-in", "check-in"]]) {
+		const plan = planSkillPrefetch(catalog, query);
+		assert.deepEqual(plan.ranked.filter(({ exactScore }) => exactScore >= 8).map(({ skill }) => skill.name), [expected], query);
+	}
+	for (const query of ["c", "it", "文"]) {
+		const plan = planSkillPrefetch(catalog, query);
+		assert.equal(plan.hasSignal, true, query);
+		assert.deepEqual(plan.selectedNames, [query]);
+	}
+	for (const query of ["testing", "build", "check"]) {
+		assert.ok(planSkillPrefetch(catalog, query).ranked.every((entry) => entry.exactScore === 0), query);
+	}
+	assert.equal(planSkillPrefetch(catalog, "Is it a quokka?").hasSignal, false);
+	const profile = normalizeProfile({ queries: { "c-testing": ["verify fixture 17"] } });
+	assert.equal(planSkillPrefetch(catalog, "verify fixture 27", { profile }).ranked[0].exactScore, 0);
+});
+
+test("a whole registered name wins over a competing prefix even with stronger usage and learned signals", () => {
+	const skills = [skill("json", "JSON schema parsing."), skill("json-schema", "Validate documents.")];
+	const profile = normalizeProfile({ queries: { json: ["json-schema"] }, clusters: { formats: ["json", "json-schema"] } });
+	const options = { profile, usagePrior: { json: 100 }, minTopK: 1, maxTopK: 1, pageSize: 1 };
+	assert.equal(searchSkillCatalog(skills, "json-schema", options).items[0].name, "json-schema");
+	assert.deepEqual(planSkillPrefetch(skills, "json-schema", options).selectedNames, ["json-schema"]);
+	assert.deepEqual(planSkillPrefetch(skills, "json-schema", { ...options, never: ["json-schema"] }).selectedNames, ["json"]);
+});
+
 test("exact name matching does not match inside a longer token", () => {
+	const github = skill("github", "Repository workflows.");
+	assert.equal(planSkillPrefetch([github], "mygithubarchive").ranked[0]?.exactScore ?? 0, 0);
+	assert.equal(planSkillPrefetch([github], "GitHubActions").ranked[0]?.exactScore, 12);
 	const plan = planSkillPrefetch([skill("git", "Version control workflows.")], "digital", {
 		minTopK: 1,
 		targetTopK: 1,
@@ -339,6 +405,22 @@ test("cluster diversity avoids spending adjacent slots on redundant skills", () 
 	});
 	assert.equal(plan.selectedNames[0], "alpha");
 	assert.equal(plan.selectedNames[1], "gamma");
+});
+
+test("catalog ranking matches the full direct order regardless of prefetch render budget", () => {
+	const skills = Array.from({ length: 28 }, (_, i) => skill(`fixture-${i}`, "Shared cloud deployment workflow."));
+	const profile = normalizeProfile({
+		clusters: { same: ["fixture-0", "fixture-1", "fixture-2", "fixture-3"] },
+		queries: { "fixture-12": ["provision staging infrastructure"] },
+		negativeHints: { "fixture-2": ["deployment"] },
+	});
+	const options = { profile, maxTopK: 5, usagePrior: { "fixture-1": 10 }, never: ["fixture-4"], fullRenderBudgetChars: 0 };
+	for (const query of ["fixture-2", "cloud deployment", "provision staging infrastructure", "cloud deployment for the workflow that must handle events", "zzzzzz"]) {
+		const expected = planSkillPrefetch(skills, query, options).ranked.map(({ skill }) => skill.name);
+		assert.deepEqual(rankSkillNames(skills, query, options), expected);
+	}
+	assert.equal(rankSkillNames(skills, "cloud deployment", options).length, skills.length - 1);
+	assert.deepEqual(rankSkillNames(skills, "cloud", { never: ["*"] }), []);
 });
 
 test("marginal budget skips an oversized result and continues to a useful candidate", () => {
@@ -793,6 +875,10 @@ test("all exact direct slots are preserved, and an oversized contextual skill fa
 	assert.equal(exact.selectedNames.includes("review-workflow"), false);
 	assert.equal(exact.selectedNames.includes("git-review"), true);
 	assert.equal(exact.selectedNames.includes("review-git"), true);
+	const prose = planSkillPrefetch(exactSkills,
+		"Please use git-review and review-git on diffs and patches, assess critical customer issues",
+		{ profile: exactProfile, minTopK: 2, targetTopK: 2, maxTopK: 2 });
+	assert.deepEqual(prose.selectedNames, ["git-review", "review-git"]);
 
 	const budgetSkills = [
 		skill("database-migration", "Plan database schema migrations."),

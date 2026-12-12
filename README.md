@@ -6,7 +6,7 @@ Keep a large skill library installed and let Pi look up what it needs. Pi alread
 
 ## Install
 
-Requires **Pi 1.9.1+** and **Node.js 22.19+**.
+Requires **Pi 1.10.0+** and **Node.js 22.19+**.
 
 ```bash
 pi install npm:@aeondave/pi-skill-optimizer
@@ -39,13 +39,15 @@ In a benchmark with **about 400 simulated skills**, one model answered all six t
 | Compact index | 36,989 | 11 |
 | Prepared topic cards | 17,814 | 15 |
 
-Topic cards used **52% fewer input tokens than the compact index** and took four extra requests. Small libraries have less to gain. With one installed skill, the optimizer added 1.9 kB to the first Pi request. [Complete request measurements](BENCHMARK.md#complete-first-request-on-pi-191)
+Topic cards used **52% fewer input tokens than the compact index** and took four extra requests. Small libraries have less to gain. With one installed skill, the optimizer added 1.9 kB to the first Pi request. [Complete request measurements on Pi 1.10](BENCHMARK.md#complete-first-request-on-pi-1100)
 
-For authors maintaining large libraries, the duplicate-description audit fell from **6.15 s to 0.13 s** on 10,000 mixed synthetic descriptions, with the same 1,398 duplicate findings in the same order. [Audit timings and memory use](BENCHMARK.md#duplicate-description-audit-speed)
+In a [public retrieval test](BENCHMARK.md#retrieval-on-public-skill-descriptions) with 5,648 skill descriptions, the first result matched an expected skill on **64%** of held-out tasks, up from 23% in 3.2.4. Tasks that need several skills are harder. Use a second, more specific search if a step is missing.
+
+See also [long-session timings](BENCHMARK.md#cost-of-unchanged-history) and [duplicate-description audit performance](BENCHMARK.md#duplicate-description-audit-speed).
 
 ## Give Pi a map of your library
 
-Run the optional setup to organize your installed skills into browsable topics.
+**No setup is required.** Pi starts with a compact index of eligible skill names, searches their descriptions locally and can load a skill by exact name. For large libraries or tasks in several languages, you can also prepare topic cards.
 
 ```text
 /skill-optimizer init
@@ -59,9 +61,9 @@ Init saves each completed batch. To pause setup, run the following command.
 /skill-optimizer cancel
 ```
 
-Run init again to finish missing work or refresh changed skills. It saves the generated topic cards in the optimizer profile. Everyday discovery runs locally, and Pi's main model chooses which skills to load. If two skills sound alike, put the input format or condition that distinguishes them in their descriptions. Init reads those descriptions when it creates the cards.
+Run init again to finish missing work or refresh changed skills. Skills without a current card remain available under `unclassified`. If two skills sound alike, include the condition that distinguishes them in their descriptions.
 
-If your request and the skill descriptions use different languages, Pi can browse a topic or search in the language of the descriptions. The local text search can miss an otherwise relevant skill. [English and Italian search results](BENCHMARK.md#indirect-queries-on-a-public-skill-catalog)
+For example, given “Unisci i documenti scansionati”, the model can browse `office` and compare English summaries even when a text search finds no shared words. The plugin needs no translations or extra model call to choose a topic. [Multilingual trial with and without init](BENCHMARK.md#multilingual-discovery-with-and-without-init)
 
 Reduced results keep their originals in local archives for seven days by default. Collecting a benchmark corpus requires an explicit command. [Privacy and persistence](docs/CONFIGURATION.md#telemetry-and-persistence)
 

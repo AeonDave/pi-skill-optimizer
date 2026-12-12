@@ -256,6 +256,75 @@ test("search pagination is deterministic and cursors are catalog/query bound", (
 	);
 });
 
+test("literal tool names take priority over normalized siblings, even without lexical tokens", () => {
+	const catalog = buildToolDiscoveryCatalog([
+		{ name: "read" }, { name: "report_1" }, { name: "report_2" },
+		{ name: "Ticket" }, { name: "ticket" }, { name: "x" }, { name: "report-report" },
+	]);
+	for (const name of ["report_2", "ticket", "Ticket", "x", "report-report"]) {
+		const result = searchToolDiscoveryCatalog(catalog, ` ${name} `);
+		assert.equal(result.confidence, "high");
+		assert.deepEqual(result.results.map((match) => match.name), [name]);
+		assert.deepEqual(result.results[0]?.matchedFields, ["name"]);
+		assert.ok(result.results[0]?.matchedTerms.length, "the optimizer activates only positive matches");
+		assert.deepEqual(planToolActivation(catalog, name, { topK: 1 }).activeNames, ["read", name]);
+	}
+});
+
+test("exact requests for active tools never offer inactive siblings as substitutes", () => {
+	const catalog = buildToolDiscoveryCatalog([
+		{ name: "read" }, { name: "read_3" },
+		{ name: "report_1" }, { name: "report_2" },
+		{ name: "x" }, { name: "ordinary" },
+	], { protect: ["report_1", "x"] });
+	for (const name of ["read", "report_1", "x"]) {
+		const page = searchToolDiscoveryCatalog(catalog, ` ${name} `);
+		assert.equal(page.failOpen, false);
+		assert.equal(page.total, 0);
+		assert.deepEqual(page.results, []);
+		const plan = planToolActivation(catalog, name, { topK: 5 });
+		assert.equal(plan.failOpen, false);
+		assert.deepEqual(plan.activeNames, catalog.alwaysActiveNames);
+		assert.deepEqual(plan.selectedNames, []);
+	}
+});
+
+test("an exact used name keeps only its own identity without shadowing a distinct request", () => {
+	const catalog = buildToolDiscoveryCatalog([
+		{ name: "report_1" }, { name: "report_2" },
+		{ name: "Ticket" }, { name: "ticket" }, { name: "other" },
+	]);
+	const options = { topK: 5, usedNames: new Set(["report_1", "Ticket"]) };
+	for (const name of options.usedNames) {
+		const plan = planToolActivation(catalog, name, options);
+		assert.deepEqual(plan.activeNames, ["report_1", "Ticket"]);
+		assert.deepEqual(plan.selectedNames, []);
+	}
+	for (const name of ["report_2", "ticket"]) {
+		assert.deepEqual(planToolActivation(catalog, name, options).selectedNames, [name]);
+	}
+});
+
+test("a lexical cursor cannot skip an exact identifier with the same normalized tokens", () => {
+	const catalog = buildToolDiscoveryCatalog([{ name: "report_1" }, { name: "report_2" }]);
+	const page = searchToolDiscoveryCatalog(catalog, "report", { pageSize: 1 });
+	assert.ok(page.nextCursor);
+	assert.throws(() => searchToolDiscoveryCatalog(catalog, "report_2", { cursor: page.nextCursor }), /Invalid tool discovery cursor/);
+});
+
+test("long tool queries retain matched terms from the middle and count each document once per term", () => {
+	const catalog = buildToolDiscoveryCatalog([
+		{ name: "invoice_audit", description: "Invoice review", parameters: { properties: { audit: { type: "boolean" } } } },
+		{ name: "invoice_lookup", description: "Review requests" },
+	]);
+	const noise = Array.from({ length: 1_000 }, (_, i) => `noise${i}`).join(" ");
+	const query = `${noise} invoice audit ${noise}`;
+	const short = searchToolDiscoveryCatalog(catalog, "noise1 invoice audit");
+	const long = searchToolDiscoveryCatalog(catalog, query);
+	assert.deepEqual(long.results, short.results);
+	assert.deepEqual(planToolActivation(catalog, query, { topK: 1 }).selectedNames, ["invoice_audit"]);
+});
+
 test("tools that differ only in case have independent catalog identities", () => {
 	const upper = { name: "Ticket", description: "Read support tickets" };
 	const lower = { name: "ticket", description: "Archive resolved records" };

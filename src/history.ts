@@ -1,7 +1,7 @@
 /** Pure, view-only deduplication of repeated large tool-result text. */
 
 import { createHash } from "node:crypto";
-import { DEFAULT_OUTPUT_PATTERNS, OUTPUT_LINE_SEPARATOR } from "./output.ts";
+import { isKnownReducedOutput, outputOwner, protectedEvidenceLines } from "./output.ts";
 
 export interface HistoryToolResult {
 	content: unknown;
@@ -77,21 +77,6 @@ function textContent(content: unknown): TextualContent | undefined {
 	};
 }
 
-function matchesProtectedEvidence(text: string, patterns: readonly RegExp[]): boolean {
-	const lines = text.split(OUTPUT_LINE_SEPARATOR);
-	for (const pattern of patterns) {
-		for (const line of lines) {
-			pattern.lastIndex = 0;
-			if (pattern.test(line)) {
-				pattern.lastIndex = 0;
-				return true;
-			}
-		}
-		pattern.lastIndex = 0;
-	}
-	return false;
-}
-
 function artifactId(fingerprint: string): string {
 	return `${HISTORY_REF_PREFIX}${createHash("sha256").update(fingerprint).digest("base64url")}`;
 }
@@ -102,9 +87,9 @@ function referenceText(id: string): string {
 
 /**
  * Replace only later exact duplicates in the returned view. The first content
- * remains verbatim. Errors, protected evidence, mixed/image content, and small
- * results are never candidates. Every replacement has an in-memory recovery
- * artifact and resolver in the returned value.
+ * remains verbatim. Errors, protected evidence, mixed/image content, native
+ * limits, prior reductions and small results are never candidates.
+ * Every replacement has an in-memory recovery artifact and resolver.
  */
 export function deduplicateToolResultHistory<T extends HistoryToolResult>(
 	results: readonly T[],
@@ -113,30 +98,30 @@ export function deduplicateToolResultHistory<T extends HistoryToolResult>(
 	const minBytes = typeof options.minBytes === "number" && Number.isFinite(options.minBytes) && options.minBytes >= 0
 		? Math.floor(options.minBytes)
 		: DEFAULT_HISTORY_DEDUP_MIN_BYTES;
-	const patterns = [...DEFAULT_OUTPUT_PATTERNS, ...(options.protectedPatterns ?? [])];
 	const retainedIds = options.retainedIds ?? new Set<string>();
 	const maxArtifacts = typeof options.maxArtifacts === "number"
 		&& Number.isFinite(options.maxArtifacts)
 		&& options.maxArtifacts >= 0
 		? Math.floor(options.maxArtifacts)
 		: Number.POSITIVE_INFINITY;
-	const firstById = new Map<string, HistoryArtifact>();
+	const firstById = new Map<string, HistoryArtifact | null>();
 	const usedArtifacts = new Map<string, HistoryArtifact>();
-	const admittedIds = new Set<string>();
+	let remainingCapacity = maxArtifacts - retainedIds.size;
 	let next: T[] | undefined;
 	let duplicates = 0;
 
 	for (let index = 0; index < results.length; index++) {
 		const result = results[index];
-		if (result.isError === true || result.is_error === true) continue;
+		if (result.isError === true || result.is_error === true || outputOwner(result.details)) continue;
 		const extracted = textContent(result.content);
 		if (!extracted) continue;
 		// UTF-8 hashing would replace them and create ambiguous recovery handles.
 		if (!extracted.text.isWellFormed()) continue;
 		const bytes = Buffer.byteLength(extracted.text, "utf8");
-		if (bytes < minBytes || matchesProtectedEvidence(extracted.text, patterns)) continue;
+		if (bytes < minBytes) continue;
 		const id = artifactId(extracted.fingerprint);
 		const first = firstById.get(id);
+		if (first === null) continue;
 		if (!first) {
 			firstById.set(id, { id, content: result.content, text: extracted.text, bytes });
 			continue;
@@ -147,21 +132,28 @@ export function deduplicateToolResultHistory<T extends HistoryToolResult>(
 		// A configurable low threshold is eligibility, never permission to expand
 		// small results (or recursively replace their already compact references).
 		if (Buffer.byteLength(reference, "utf8") >= bytes) continue;
-		if (!retainedIds.has(id) && !admittedIds.has(id) && retainedIds.size + admittedIds.size >= maxArtifacts) continue;
+		if (!usedArtifacts.has(id)) {
+			const retained = retainedIds.has(id);
+			if (!retained && remainingCapacity <= 0) continue;
+			// Only a prospective replacement needs the expensive line scan. Cache
+			// refusals too so repeated diagnostic output is checked just once.
+			if (isKnownReducedOutput(first.text) || protectedEvidenceLines(first.text, options.protectedPatterns, 1).length > 0) {
+				firstById.set(id, null);
+				continue;
+			}
+			usedArtifacts.set(id, first);
+			if (!retained) remainingCapacity--;
+		}
 
 		if (!next) next = results.slice() as T[];
 		next[index] = { ...result, content: extracted.replace(reference) };
-		usedArtifacts.set(id, first);
-		if (!retainedIds.has(id)) admittedIds.add(id);
 		duplicates += 1;
 	}
 
-	const artifacts = [...usedArtifacts.values()];
-	const artifactsById = new Map(artifacts.map((artifact) => [artifact.id, artifact]));
 	return {
 		next: next ?? results,
-		artifacts,
+		artifacts: [...usedArtifacts.values()],
 		duplicates,
-		resolve: (id) => artifactsById.get(id),
+		resolve: (id) => usedArtifacts.get(id),
 	};
 }

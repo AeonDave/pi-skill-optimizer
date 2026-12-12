@@ -9,5 +9,5 @@ export const INIT_PROFILE_PROMPT = readFileSync(
 	new URL("./prompts/init-profile.md", import.meta.url),
 	"utf8",
 )
-	.replace("{{ACTIVATION_TASKS}}", JSON.stringify(ACTIVATION_TASKS))
-	.replace("{{CATALOG_TAGS}}", JSON.stringify(CATALOG_TAGS));
+	.replace("{{ACTIVATION_TASKS}}", ACTIVATION_TASKS.join(", "))
+	.replace("{{CATALOG_TAGS}}", CATALOG_TAGS.map(({ id, description }) => `${id}\t${description}`).join("\n"));

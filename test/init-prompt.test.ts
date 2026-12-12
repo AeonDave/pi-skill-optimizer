@@ -10,9 +10,8 @@ test("explicit init version 6 requires semantic catalog cards from the shared ta
 	assert.match(INIT_PROFILE_PROMPT, /200 characters/i);
 	assert.match(INIT_PROFILE_PROMPT, /Do not emit.*sourceHash|Never emit.*sourceHash/i);
 	assert.doesNotMatch(INIT_PROFILE_PROMPT, /\{\{(?:ACTIVATION_TASKS|CATALOG_TAGS)\}\}/);
-	for (const tag of CATALOG_TAGS) {
-		assert.ok(INIT_PROFILE_PROMPT.includes(tag.id), `missing catalog tag ${tag.id}`);
-	}
+	const lines = INIT_PROFILE_PROMPT.split(/\r?\n/);
+	assert.deepEqual(lines.filter((line) => line.includes("\t")), CATALOG_TAGS.map(({ id, description }) => `${id}\t${description}`));
 	assert.match(INIT_PROFILE_PROMPT, /`discipline` for skills whose main contribution is execution habits/i);
 	assert.match(INIT_PROFILE_PROMPT, /use the canonical `other` tag rather than forcing a nearby/i);
 });

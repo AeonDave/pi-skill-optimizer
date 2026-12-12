@@ -25,13 +25,15 @@ function payload(skillCount: number): unknown {
 	return { system: catalog(skillCount), messages };
 }
 
-function measure(skillCount: number, iterations: number): void {
-	const request = payload(skillCount);
+function measure(skillCount: number, iterations: number, request: unknown = payload(skillCount)): void {
 	const startCold = performance.now();
 	const cold = optimizePayload(request, DEFAULT_CONFIG);
 	const coldMs = performance.now() - startCold;
 	if (cold.removedChars <= 0 || cold.catalogNames.length !== skillCount) {
 		throw new Error(`performance fixture failed for ${skillCount} skills`);
+	}
+	if (cold.removedChars !== JSON.stringify(request).length - JSON.stringify(cold.next).length) {
+		throw new Error("reported savings differ from the serialized request");
 	}
 	const samples: number[] = [];
 	for (let index = 0; index < iterations; index += 1) {
@@ -49,6 +51,17 @@ function measure(skillCount: number, iterations: number): void {
 console.log(`Synthetic request latency | ${process.platform}/${process.arch} | Node ${process.version} | not UI/model latency`);
 measure(284, 30);
 measure(2_000, 30);
+
+for (const count of [0, 256]) {
+	console.log(`Unchanged history | ${count} tool results of 24,000 characters`);
+	measure(400, 30, { messages: [
+		{ role: "system", sections: { skills: catalog(400) } },
+		{ role: "user", content: "triage an incident from logs" },
+		...Array.from({ length: count }, (_, i) => ({
+			role: "toolResult", toolName: "read", content: [{ type: "text", text: String(i).padEnd(24_000, "x") }],
+		})),
+	] });
+}
 
 /**
  * Usage evidence runs on every provider request over the whole selected skill

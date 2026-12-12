@@ -44,7 +44,7 @@ export const CATALOG_TAGS: readonly Readonly<{ id: string; description: string }
 	{ id: "other", description: "Topics outside this vocabulary; inspect before assuming no skill fits" },
 ].map((tag) => Object.freeze(tag)));
 
-const KNOWN_TAGS = new Set(CATALOG_TAGS.map(({ id }) => id));
+const TOPICS = new Map(CATALOG_TAGS.map(({ id, description }) => [id, description]));
 const UNCLASSIFIED = "unclassified";
 const PAGE_BUDGET_CHARS = 3_000;
 /** Only a ranker-top-3 off-bucket match may be promoted into the listed head. */
@@ -240,7 +240,7 @@ export function normalizeCatalogMetadata(value: unknown): CatalogMetadata | unde
 		// cannot validate that requirement without rejecting valid abbreviations.
 		if (!summary || summary.length > 200) continue;
 		if (!Array.isArray(rawTags) || rawTags.length < 1 || rawTags.length > 3) continue;
-		if (!rawTags.every((tag): tag is string => typeof tag === "string" && KNOWN_TAGS.has(tag))) continue;
+		if (!rawTags.every((tag): tag is string => typeof tag === "string" && TOPICS.has(tag))) continue;
 		const tags = [...new Set(rawTags)].sort(compare);
 		if (tags.length !== rawTags.length) continue;
 		if (typeof sourceHash !== "string" || !/^[a-f0-9]{64}$/u.test(sourceHash)) continue;
@@ -274,7 +274,7 @@ function sourceSummary(description: string): string {
 function facetsFor(items: readonly CatalogSkillItem[]): readonly Readonly<CatalogFacet>[] {
 	const counts = new Map<string, number>();
 	for (const item of items) for (const tag of item.tags) counts.set(tag, (counts.get(tag) ?? 0) + 1);
-	return Object.freeze([...CATALOG_TAGS.map(({ id }) => id), UNCLASSIFIED]
+	return Object.freeze([...TOPICS.keys(), UNCLASSIFIED]
 		.filter((id) => counts.has(id))
 		.map((id) => Object.freeze({ id, count: counts.get(id)! })));
 }
@@ -345,18 +345,16 @@ export function renderTagDirectory(
 }
 
 function renderPreparedDirectory(catalog: PreparedSkillCatalog, budgetChars = 4_000): TagDirectory {
-	const descriptions = new Map(CATALOG_TAGS.map(({ id, description }) => [id, description]));
 	// Facets already carry every populated id exactly once, so the directory lists
 	// only rows a model can actually select: a zero-count row is pure token cost.
 	const rows = catalog.facets.map(({ id, count }) => id === UNCLASSIFIED
 		? `${UNCLASSIFIED}\tMissing or stale metadata; source-description cards remain available\t${count}`
-		: `${id}\t${descriptions.get(id) ?? id}\t${count}`);
+		: `${id}\t${TOPICS.get(id) ?? id}\t${count}`);
 	const text = [
 		"<!--skill-optimizer:tags:v1-->",
 		`<skill_directory version="${CATALOG_VERSION}" total="${catalog.total}" unclassified="${catalog.unclassified}">`,
-		"Discovery metadata, not loaded instructions. Choose skills using the current task and work context.",
-		'Use skill_search action="search" with tags (match="any" or "all") to browse cards. Query orders the selected bucket, promotes at most three description-matching cards from outside it into the head (rescue:true), and keeps the rest of those matches behind the bucket. Empty filters browse all skills. rest lists remaining names; load by exact name or continue the cursor.',
-		'Load a known exact name directly with skill_search action="load" name="..."; browsing is optional.',
+		'For each distinct need, choose the closest listed tag by meaning, regardless of task language. Use skill_search action="search" with tags and specific query terms. Matches outside the tag can appear too.',
+		'Compare card summaries. rest lists more names. Load instructions directly by exact name with action="load" if relevant.',
 		"tag\tdescription\tcount",
 		...rows,
 		"</skill_directory>",
@@ -451,6 +449,30 @@ export function createSkillCatalogBrowser(
 	});
 }
 
+/** A query alone returns direct hits. With tags, retain the whole topic even
+ * across languages, and promote only outsiders in the first three valid hits. */
+function rankedCards(
+	catalog: PreparedSkillCatalog,
+	order: readonly string[],
+	bucket?: PreparedSkillCatalog["skills"],
+): CatalogBrowseItem[] {
+	const byName = new Map(catalog.skills.map((item) => [item.name, item]));
+	const remaining = bucket && new Map(bucket.map((item) => [item.name, item]));
+	const head: CatalogBrowseItem[] = [];
+	const tail: CatalogBrowseItem[] = [];
+	for (const name of order) {
+		const item = byName.get(name);
+		if (!item) continue;
+		byName.delete(name); // Unknown names and repeats consume no rank.
+		const outside = remaining !== undefined && !remaining.delete(name);
+		if (outside && head.length >= RESCUE_PROMOTION_LIMIT) tail.push(browseCard(item));
+		else head.push(browseCard(item, outside));
+	}
+	if (!remaining) return head;
+	for (const item of remaining.values()) head.push(browseCard(item));
+	return head.concat(tail);
+}
+
 function browsePrepared(
 	catalog: PreparedSkillCatalog,
 	options: CatalogBrowseOptions,
@@ -458,8 +480,11 @@ function browsePrepared(
 ): CatalogBrowseResult {
 	const rawTags = options.tags ?? [];
 	if (!Array.isArray(rawTags) || rawTags.length > CATALOG_TAGS.length + 1) throw new RangeError("Too many catalog tags");
-	const unknown = rawTags.filter((tag) => !KNOWN_TAGS.has(tag) && tag !== UNCLASSIFIED);
-	if (unknown.length) throw new RangeError(`Unknown catalog tags: ${unknown.join(", ")}. Known tags: ${[...KNOWN_TAGS, UNCLASSIFIED].join(", ")}`);
+	const unknown = rawTags.filter((tag) => !TOPICS.has(tag) && tag !== UNCLASSIFIED);
+	if (unknown.length) {
+		const available = catalog.facets.map(({ id }) => id).join(", ");
+		throw new RangeError(`Unknown catalog tags: ${unknown.join(", ")}. Omit tags for text search.${available ? ` Available tags: ${available}` : ""}`);
+	}
 	const tags = [...new Set(rawTags)].sort(compare);
 	const match = options.match ?? "any";
 	if (match !== "any" && match !== "all") throw new TypeError("Catalog tag match must be any or all");
@@ -472,56 +497,16 @@ function browsePrepared(
 	const planKey = JSON.stringify({ tags, match, query, orderedNames: options.orderedNames });
 	let plan = plans?.get(planKey);
 	if (!plan) {
-		let bucket = [...catalog.skills];
-		if (tags.length) bucket = bucket.filter((item) => match === "all"
+		const bucket = tags.length ? catalog.skills.filter((item) => match === "all"
 			? tags.every((tag) => item.tags.includes(tag))
-			: tags.some((tag) => item.tags.includes(tag)));
-		let candidates: readonly Readonly<CatalogBrowseItem>[] = bucket.map((item) => browseCard(item));
-		if (options.orderedNames !== undefined) {
-			const byName = new Map(catalog.skills.map((item) => [item.name, item]));
-			const bucketNames = new Set(bucket.map(({ name }) => name));
-			const listed: Readonly<CatalogSkillItem>[] = [];
-			const rescue: Readonly<CatalogSkillItem>[] = [];
-			// Rank is the caller's overall order; only its first three positions may promote.
-			const rank = new Map<string, number>();
-			for (const name of new Set(options.orderedNames)) {
-				const item = byName.get(name);
-				if (!item) continue;
-				rank.set(name, rank.size);
-				(bucketNames.has(name) ? listed : rescue).push(item);
-			}
-			if (tags.length) {
-				// An explicitly selected semantic bucket stays complete and keeps priority:
-				// listed matches first, then the bucket's remaining cards in canonical order,
-				// then off-bucket description matches as an explicit lexical rescue tail.
-				// A cross-language query therefore reorders a bucket without hiding a card.
-				// A rescue card inside the ranker's overall top 3 is promoted into that head
-				// at its rank position (marked `rescue: true`) so the best cross-bucket hit is
-				// not pushed behind a complete bucket; every other outsider stays in the tail.
-				const head = [...listed];
-				const promoted = new Set<string>();
-				for (const item of rescue) {
-					if (promoted.size >= RESCUE_PROMOTION_LIMIT || rank.get(item.name)! >= RESCUE_PROMOTION_LIMIT) continue;
-					head.push(item);
-					promoted.add(item.name);
-				}
-				head.sort((left, right) => rank.get(left.name)! - rank.get(right.name)!);
-				const inHead = new Set(head.map(({ name }) => name));
-				candidates = [
-					...head.map((item) => browseCard(item, promoted.has(item.name))),
-					...bucket.filter(({ name }) => !inHead.has(name)).map((item) => browseCard(item)),
-					...rescue.filter(({ name }) => !promoted.has(name)).map((item) => browseCard(item)),
-				];
-			} else {
-				// Query-only browsing is lexical filtering/ranking; appending the rest of the
-				// catalog here would defeat the abstention the caller relies on.
-				candidates = listed.map((item) => browseCard(item));
-			}
-		}
+			: tags.some((tag) => item.tags.includes(tag))) : undefined;
+		const candidates = options.orderedNames === undefined
+			? (bucket ?? catalog.skills).map((item) => browseCard(item))
+			: rankedCards(catalog, options.orderedNames, bucket);
 		plan = {
 			candidates,
 			// Facets describe the selected bucket only: a lexical rescue never widens them.
-			facets: facetsFor(bucket),
+			facets: bucket ? facetsFor(bucket) : catalog.facets,
 			filterHash: fingerprintText(JSON.stringify({ tags, match, query, order: candidates.map(({ name }) => name) })),
 		};
 		if (plans) {
@@ -551,7 +536,14 @@ function browsePrepared(
 		result = candidate;
 	}
 	const paginated = result!;
-	if (!firstPage || offset + paginated.items.length >= candidates.length) return paginated;
+	if (!firstPage || paginated.items.length < REST_MIN_CARDS || paginated.items.length >= candidates.length) return paginated;
+	// Any page with `rest` contains every name once, plus its quotes and at least one
+	// separator per name. Stop before repeatedly serializing an impossible remainder.
+	let namesFloor = 0;
+	for (const { name } of candidates) {
+		namesFloor += name.length + 3;
+		if (namesFloor > PAGE_BUDGET_CHARS) return paginated;
+	}
 	// Names-only remainder: the first page names every candidate still unlisted so a
 	// typical bucket (up to ~73 cards) is answerable from one response. It ships only
 	// next to at least three complete cards, and the largest such page that still fits

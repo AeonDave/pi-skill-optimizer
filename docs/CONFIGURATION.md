@@ -4,8 +4,8 @@
 
 ## Installation and updates
 
-Requires Pi 1.9.1 and Node.js 22.19 or newer. Development packages and host
-integration tests target Pi 1.9.1. Pi supplies the runtime libraries.
+Requires Pi 1.10.0 and Node.js 22.19 or newer. Development packages and host
+integration tests target Pi 1.10.0. Pi supplies the runtime libraries.
 
 ```bash
 pi install npm:@aeondave/pi-skill-optimizer
@@ -89,7 +89,7 @@ Global configuration lives at `~/.pi/agent/skill-optimizer/config.json`. In a wo
 | `catalogBudgetChars` | `8000` | Soft request-global budget for compact-index intents; generated tag directories are capped at `min(4000, this value)` characters per catalog |
 | `intentMaxChars` | `96` | Maximum rendered intent length |
 | `prefetchTarget` | `5` | Ordinary prefetch target in no-card mode |
-| `prefetchMin` | `3` | Minimum adaptive prefetch count in no-card mode |
+| `prefetchMin` | `3` | No-card target for confident matches and [longer tasks with good lexical coverage](RANKING.md#discovery-has-two-profile-modes) |
 | `prefetchMax` | `8` | Maximum adaptive prefetch count in no-card mode |
 | `prefetchBudgetChars` | `6000` | No-card overlay budget for verbatim names and descriptions, not full skill instructions |
 | `fuzzyCandidateLimit` | `8` | Bound for name and alias typo recovery |
@@ -111,7 +111,7 @@ Global configuration lives at `~/.pi/agent/skill-optimizer/config.json`. In a wo
 | `outputTools` | `["*"]` | Eligible tool-name patterns |
 | `outputModel` | `""` | Explicit model for guarded extraction |
 | `outputExtractMinBytes` | `32000` | Minimum input size for extraction |
-| `outputExtractExclude` | common listing commands | Tools excluded from extraction |
+| `outputExtractExclude` | common listing commands | Skip model extraction by initial program name. Recognizes common launchers and quoted executable paths on a best-effort basis. Shell pipelines and scripts are not parsed. |
 | `outputArchiveTtlHours` | `168` | Archive retention period |
 
 Configuration is also available through `PI_SKILL_OPTIMIZER_*` environment variables. Lists are comma-separated. The bypass exists only as `PI_SKILL_OPTIMIZER_DISABLE` and uses boolean semantics; there is no `disable` configuration key. Output exceptions retain the exact names `PI_SKILL_OPTIMIZER_OUTPUT_MIN_SAVINGS_RATIO` and `PI_SKILL_OPTIMIZER_OUTPUT_EXCLUDE`.

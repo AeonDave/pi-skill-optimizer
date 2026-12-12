@@ -89,7 +89,7 @@ export interface ToolSearchPage {
 export interface ToolActivationOptions {
 	/** Maximum ordinary candidates to activate after a confident search. */
 	topK: number;
-	/** Tools observed in conversation history. Matching is case-insensitive. */
+	/** Tools observed in conversation history, using Pi's exact registered names. */
 	usedNames?: ReadonlySet<string>;
 }
 
@@ -128,6 +128,7 @@ const FIELD_LENGTH_NORMALIZATION: Readonly<Record<ToolSearchField, number>> = {
 	schemaText: 0.75,
 };
 const BM25_K1 = 1.2;
+const EXACT_NAME_BONUS = 12;
 const MAX_NAME_SEARCH_CHARS = 512;
 const MAX_DESCRIPTION_SEARCH_CHARS = 4_096;
 const MAX_FIELD_TERMS = 512;
@@ -156,7 +157,6 @@ interface RankedEntry {
 interface Ranking {
 	ranked: RankedEntry[];
 	queryTerms: string[];
-	knownQueryTerms: number;
 	confidence: ToolSearchConfidence;
 }
 
@@ -330,39 +330,60 @@ export function buildToolDiscoveryCatalog(
 	});
 }
 
-function uniqueTerms(query: string): string[] {
-	return [...new Set(tokenizeSearchQuery(query))];
+/** Count each matching tool once per term, scanning the smaller side of each intersection. */
+function queryDocumentFrequency(entries: readonly ToolDiscoveryEntry[], terms: ReadonlySet<string>): Map<string, number> {
+	const matched = new Set<string>();
+	const counts = new Map<string, number>();
+	for (const entry of entries) {
+		matched.clear();
+		for (const field of FIELD_ORDER) {
+			const index = entry.fields[field].frequencies;
+			const smaller = terms.size <= index.size ? terms : index;
+			const other = smaller === terms ? index : terms;
+			for (const term of smaller.keys()) if (other.has(term)) matched.add(term);
+		}
+		for (const term of matched) counts.set(term, (counts.get(term) ?? 0) + 1);
+	}
+	return counts;
 }
 
-function rankEntries(entries: readonly ToolDiscoveryEntry[], query: string): Ranking {
-	const queryTerms = uniqueTerms(query);
+function rankEntries(entries: readonly ToolDiscoveryEntry[], query: string, activeNames: readonly string[]): Ranking {
+	// Tool identities are case-sensitive. Lexical tokenization discards numeric suffixes,
+	// punctuation and short names, so resolve a complete registered identifier first.
+	const identifier = query.trim();
+	// Already satisfied. Neither lexical siblings nor the weak-evidence fallback
+	// should activate another tool when the requested identity is active.
+	if (activeNames.includes(identifier)) return { ranked: [], queryTerms: [identifier], confidence: "high" };
+	const literal = entries.find((entry) => entry.name === identifier);
+	if (literal) {
+		return {
+			ranked: [{ entry: literal, score: EXACT_NAME_BONUS, matchedTerms: [identifier], matchedFields: ["name"], exactName: true }],
+			queryTerms: [identifier],
+			confidence: "high",
+		};
+	}
+	const terms = new Set(tokenizeSearchQuery(query));
+	const queryTerms = [...terms];
 	if (queryTerms.length === 0 || entries.length === 0) {
-		return { ranked: [], queryTerms, knownQueryTerms: 0, confidence: "none" };
+		return { ranked: [], queryTerms, confidence: "none" };
 	}
 
+	const documentFrequency = queryDocumentFrequency(entries, terms);
+	const knownTerms = queryTerms.filter((term) => documentFrequency.has(term));
+	if (knownTerms.length === 0) return { ranked: [], queryTerms, confidence: "none" };
 	const averageLength = Object.fromEntries(FIELD_ORDER.map((field) => [
 		field,
 		Math.max(1, entries.reduce((sum, entry) => sum + entry.fields[field].length, 0) / entries.length),
 	])) as Record<ToolSearchField, number>;
-	const documentFrequency = new Map<string, number>();
-	for (const term of queryTerms) {
-		let count = 0;
-		for (const entry of entries) {
-			if (FIELD_ORDER.some((field) => entry.fields[field].frequencies.has(term))) count += 1;
-		}
-		documentFrequency.set(term, count);
-	}
-	const knownQueryTerms = queryTerms.filter((term) => (documentFrequency.get(term) ?? 0) > 0).length;
-	const exactQuery = queryTerms.join(" ");
+	const exactQuery = knownTerms.length === queryTerms.length ? knownTerms.join(" ") : "";
 	const ranked: RankedEntry[] = [];
 
 	for (const entry of entries) {
 		let score = 0;
 		const matchedTerms: string[] = [];
 		const matchedFieldSet = new Set<ToolSearchField>();
-		for (const term of queryTerms) {
-			const df = documentFrequency.get(term) ?? 0;
-			if (df === 0) continue;
+		for (const term of knownTerms) {
+			const df = documentFrequency.get(term)!;
 			let combinedFrequency = 0;
 			for (const field of FIELD_ORDER) {
 				const index = entry.fields[field];
@@ -379,7 +400,7 @@ function rankEntries(entries: readonly ToolDiscoveryEntry[], query: string): Ran
 			score += idf * (combinedFrequency * (BM25_K1 + 1)) / (combinedFrequency + BM25_K1);
 		}
 		const exactName = exactQuery.length > 0 && exactQuery === [...entry.fields.name.frequencies.keys()].join(" ");
-		if (exactName) score += 12;
+		if (exactName) score += EXACT_NAME_BONUS;
 		if (score > 0) {
 			ranked.push({
 				entry,
@@ -392,11 +413,11 @@ function rankEntries(entries: readonly ToolDiscoveryEntry[], query: string): Ran
 	}
 
 	ranked.sort((a, b) => b.score - a.score || a.entry.sourceIndex - b.entry.sourceIndex || a.entry.canonicalName.localeCompare(b.entry.canonicalName));
-	if (ranked.length === 0) return { ranked, queryTerms, knownQueryTerms, confidence: "none" };
+	if (ranked.length === 0) return { ranked, queryTerms, confidence: "none" };
 	const top = ranked[0];
 	const runner = ranked[1];
 	const queryCoverage = top.matchedTerms.length / queryTerms.length;
-	const knownCoverage = knownQueryTerms === 0 ? 0 : top.matchedTerms.length / knownQueryTerms;
+	const knownCoverage = top.matchedTerms.length / knownTerms.length;
 	const nameEvidence = top.matchedFields.includes("name");
 	const separated = !runner || top.score >= runner.score * 1.25;
 	const confidence: ToolSearchConfidence = top.exactName
@@ -404,7 +425,7 @@ function rankEntries(entries: readonly ToolDiscoveryEntry[], query: string): Ran
 		|| (nameEvidence && separated)
 		? "high"
 		: "low";
-	return { ranked, queryTerms, knownQueryTerms, confidence };
+	return { ranked, queryTerms, confidence };
 }
 
 function boundedInteger(value: number | undefined, fallback: number, min: number, max: number): number {
@@ -421,7 +442,7 @@ function compactDescription(description: string, maxChars: number): string {
 }
 
 function queryFingerprint(query: string): string {
-	return hashUpdate(0x811c9dc5, uniqueTerms(query).join("\0")).toString(36);
+	return hashUpdate(0x811c9dc5, query.trim()).toString(36);
 }
 
 function encodeCursor(catalog: ToolDiscoveryCatalog, query: string, offset: number): string {
@@ -449,7 +470,7 @@ export function searchToolDiscoveryCatalog(
 	options: ToolSearchOptions = {},
 ): ToolSearchPage {
 	const candidates = catalog.entries.filter((entry) => !entry.alwaysActive);
-	const ranking = rankEntries(candidates, query);
+	const ranking = rankEntries(candidates, query, catalog.alwaysActiveNames);
 	const rankedNames = new Set(ranking.ranked.map((item) => item.entry.name));
 	const fallback: RankedEntry[] = ranking.confidence === "high" ? [] : candidates
 		.filter((entry) => !rankedNames.has(entry.name))
@@ -523,9 +544,9 @@ export function planToolActivation(
 		return failedOpenPlan(catalog, alwaysActiveNames, "none", "invalid-top-k");
 	}
 
-	const ranking = rankEntries(candidates, query);
+	const ranking = rankEntries(candidates, query, alwaysActiveNames);
 	if (ranking.queryTerms.length === 0) return failedOpenPlan(catalog, alwaysActiveNames, "none", "no-signal");
-	if (ranking.ranked.length === 0) return failedOpenPlan(catalog, alwaysActiveNames, "none", "no-match");
+	if (ranking.confidence === "none") return failedOpenPlan(catalog, alwaysActiveNames, "none", "no-match");
 	if (ranking.confidence !== "high") return failedOpenPlan(catalog, alwaysActiveNames, ranking.confidence, "weak-signal");
 
 	const topK = Math.min(options.topK, ranking.ranked.length);

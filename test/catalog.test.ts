@@ -146,7 +146,10 @@ test("browse supports canonical any/all filters and an explicit unclassified rec
 	const recovery = browseSkillCatalog(skills, metadata(), { tags: ["unclassified"] });
 	assert.deepEqual(recovery.items.map(({ name }) => name), ["unknown-guide"]);
 	assert.equal(recovery.facets?.find(({ id }) => id === "unclassified")?.count, 1);
-	assert.throws(() => browseSkillCatalog(skills, metadata(), { tags: ["unknown"] }), /unknown.*architecture/i);
+	assert.throws(() => browseSkillCatalog(skills, metadata(), { tags: ["unknown"] }),
+		/unknown.*Omit tags.*Available tags: architecture, testing, review, unclassified$/i);
+	assert.throws(() => browseSkillCatalog(skills, undefined, { tags: ["unknown"] }),
+		/unknown.*Omit tags.*Available tags: unclassified$/i);
 	assert.throws(() => browseSkillCatalog(skills, metadata(), { tags: Array(CATALOG_TAGS.length + 2).fill("testing") }), /tags/i);
 	assert.throws(() => browseSkillCatalog(skills, metadata(), { match: "invalid" as never }), /match/i);
 });
@@ -509,6 +512,12 @@ test("bounded rescue promotion moves ranker top-3 outsiders into the head and ca
 	// Facets and total still describe the complete bucket plus the rescue set.
 	assert.deepEqual(page.facets!.map(({ id }) => id), ["testing"]);
 	assert.equal(page.total, 7);
+	const mixed = browseSkillCatalog(sources, source, {
+		tags: ["testing"], query: "note",
+		orderedNames: ["missing", "out-1", "bucket-b", "bucket-b", "out-3", "out-4", "bucket-a"],
+	});
+	assert.deepEqual(mixed.items.map(({ name, rescue }) => rescue ? `+${name}` : name),
+		["+out-1", "bucket-b", "+out-3", "bucket-a", "bucket-c", "out-4"]);
 	// A tag-consistent query (no outsider in the order) keeps the exact previous order.
 	const consistent = browseSkillCatalog(sources, source, { tags: ["testing"], query: "note", orderedNames: ["bucket-c", "bucket-a"] });
 	assert.deepEqual(consistent.items.map(({ name }) => name), ["bucket-c", "bucket-a", "bucket-b"]);

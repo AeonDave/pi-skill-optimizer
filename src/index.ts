@@ -46,6 +46,7 @@ import { optimizePayload, projectForcedPrompt, RECENT_SKILL_HINT_LIMIT, type Cat
 import {
 	buildExtractPrompt,
 	isRtkSource,
+	outputOwner,
 	shouldReduceToolResult,
 } from "./output.ts";
 import {
@@ -75,7 +76,7 @@ import {
 } from "./profile.ts";
 import { sliceOutputLines } from "./output-recovery.ts";
 import { createSkillRegistry, type SkillRegistry } from "./skill-loader.ts";
-import { auditSkillDescriptions, createSkillExclusionMatcher, planSkillPrefetch } from "./skills.ts";
+import { auditSkillDescriptions, createSkillExclusionMatcher, rankSkillNames } from "./skills.ts";
 import { registerSearchToolRenderers } from "./ui/search-renderers.ts";
 import {
 	addExtractionTelemetry,
@@ -196,13 +197,17 @@ function initReadinessSummary(readiness: InitReadiness): string {
 	}
 }
 
-function rankedSkillNames(registry: SkillRegistry, query: string, state: RuntimeSnapshot): string[] {
-	return planSkillPrefetch(registry.skills, query, {
+function currentUsagePrior(state: RuntimeSnapshot) {
+	return buildUsagePrior(state.usage, { halfLifeDays: state.config.usageHalfLifeDays });
+}
+
+function searchOptions(state: RuntimeSnapshot) {
+	return {
 		profile: state.profile,
-		usagePrior: buildUsagePrior(state.usage, { halfLifeDays: state.config.usageHalfLifeDays }),
+		usagePrior: currentUsagePrior(state),
 		never: state.config.excludeSkills,
 		fuzzyCandidateLimit: state.config.fuzzyCandidateLimit,
-	}).ranked.map((entry) => entry.skill.name);
+	};
 }
 
 function usagePruneOptions(snapshot: RuntimeSnapshot): UsagePruneOptions {
@@ -216,22 +221,23 @@ function usagePruneOptions(snapshot: RuntimeSnapshot): UsagePruneOptions {
 	};
 }
 
-function skillInputs(skills: readonly PiSkill[]): PiSkill[] {
+function skillInputs(skills: readonly PiSkill[], projectDir: string | undefined): PiSkill[] {
 	const seen = new Set<string>();
 	return skills.filter((skill) => {
+		if (!projectDir && skill.sourceInfo?.scope === "project") return false;
 		if (skill.disableModelInvocation || seen.has(skill.name)) return false;
 		seen.add(skill.name);
 		return true;
 	});
 }
 
-function makeSkillRegistry(skills: readonly PiSkill[]): SkillRegistry {
-	return createSkillRegistry(skillInputs(skills).map((skill) => ({
-		name: skill.name,
-		description: skill.description,
-		filePath: skill.filePath,
-		baseDir: skill.baseDir,
-	})));
+/** Only request prefetch uses the frozen prior. Explicit searches see new evidence immediately. */
+function prepareTurnSkills(skills: readonly PiSkill[], state: RuntimeSnapshot) {
+	return {
+		registry: createSkillRegistry(skills),
+		sources: skills.map(({ name, description, filePath }) => ({ name, description, location: filePath })),
+		usagePrior: currentUsagePrior(state),
+	};
 }
 
 function resolveOutputModel(ctx: ExtensionContext, spec: string): ExtensionContext["model"] {
@@ -290,7 +296,7 @@ const SKILL_SEARCH_PARAMS = Type.Object({
 		Type.Literal("location"),
 	]),
 	query: Type.Optional(Type.String()),
-	tags: Type.Optional(Type.Array(Type.String(), { maxItems: CATALOG_TAGS.length + 1, description: "Shared tag IDs from the directory; unclassified includes missing or stale cards" })),
+	tags: Type.Optional(Type.Array(Type.String(), { maxItems: CATALOG_TAGS.length + 1, description: "Only IDs listed in <skill_directory>. Omit tags without a directory." })),
 	match: Type.Optional(Type.Union([Type.Literal("any"), Type.Literal("all")])),
 	name: Type.Optional(Type.String()),
 	path: Type.Optional(Type.String()),
@@ -317,17 +323,13 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 	let cachedConfig: { projectDir: string | undefined; value: ConfigRecord } | undefined;
 	let retryAfter = 0;
 	let retryNoticeAt = 0;
-	let registry: SkillRegistry | undefined;
-	let registryReady = false;
-	let registrySources: readonly { name: string; description: string; location: string }[] | undefined;
+	let turnSkills: ReturnType<typeof prepareTurnSkills> | undefined;
 	// Retain the mutable host options: a later before_agent_start handler may own
 	// or replace sections. Read them when requests are shaped, after all start handlers.
 	let systemPromptOptions: BeforeAgentStartEvent["systemPromptOptions"] | undefined;
 	let catalogBrowserCache: { registry: SkillRegistry; profile: SkillOptimizerProfile; exclusions: string; browser: ReturnType<typeof createSkillCatalogBrowser> } | undefined;
 	const clearSkillRegistry = (): void => {
-		registry = undefined;
-		registryReady = false;
-		registrySources = undefined;
+		turnSkills = undefined;
 		catalogBrowserCache = undefined;
 	};
 	let permittedToolNames: Set<string> | undefined;
@@ -366,8 +368,7 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 	// Session-frozen usage names: captured once so an in-session load cannot rewrite the
 	// stable catalog bytes. Undefined means "not captured in this session yet".
 	let frozenUsageHints: string[] | undefined;
-	const getCatalogBrowser = (state: RuntimeSnapshot): ReturnType<typeof createSkillCatalogBrowser> => {
-		if (!registry) throw new Error("Skill registry is not initialized.");
+	const getCatalogBrowser = (state: RuntimeSnapshot, registry: SkillRegistry): ReturnType<typeof createSkillCatalogBrowser> => {
 		const exclusions = JSON.stringify(state.config.excludeSkills);
 		if (catalogBrowserCache?.registry === registry && catalogBrowserCache.profile === state.profile && catalogBrowserCache.exclusions === exclusions) {
 			return catalogBrowserCache.browser;
@@ -381,12 +382,10 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 	// Decayed usage top names, filtered to loadable catalog entries, frozen on first use.
 	const recentSkillHints = (state: RuntimeSnapshot): string[] => {
 		if (frozenUsageHints) return frozenUsageHints;
-		if (!registryReady || !registry) return [];
-		const eligible = new Set(registry.skills.map((skill) => skill.name));
+		if (!turnSkills) return [];
+		const eligible = new Set(turnSkills.registry.skills.map((skill) => skill.name));
 		const isExcluded = createSkillExclusionMatcher(state.config.excludeSkills);
-		frozenUsageHints = Object.keys(buildUsagePrior(state.usage, {
-			halfLifeDays: state.config.usageHalfLifeDays,
-		}))
+		frozenUsageHints = Object.keys(turnSkills.usagePrior)
 			.filter((name) => eligible.has(name) && !isExcluded(name))
 			.slice(0, RECENT_SKILL_HINT_LIMIT);
 		return frozenUsageHints;
@@ -395,7 +394,7 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 	const isToolDeclarationHidden = (name: string): boolean => systemPromptOptions?.hiddenTools?.includes(name) ?? false;
 	const skillResolverAvailable = (): boolean => {
 		const active = pi.getActiveTools();
-		return registryReady && active.includes("skill_search") && (!isToolDeclarationHidden("skill_search")
+		return !!turnSkills && active.includes("skill_search") && (!isToolDeclarationHidden("skill_search")
 			|| (active.includes("codemode") && !isToolDeclarationHidden("codemode") && !!systemPromptOptions?.sections.codemode));
 	};
 	// Both request passes use the same capability, source and budget guards.
@@ -404,11 +403,9 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		profile: state.profile,
 		resolverAvailable: skillResolverAvailable(),
 		customSkillsSection: Boolean(systemPromptOptions?.sections.skills),
-		skillSources: registrySources,
-		catalogSnapshot: registryReady && state.profile.catalog && registry ? getCatalogBrowser(state) : undefined,
-		usagePrior: buildUsagePrior(state.usage, {
-			halfLifeDays: state.config.usageHalfLifeDays,
-		}),
+		skillSources: turnSkills?.sources,
+		catalogSnapshot: state.profile.catalog && turnSkills ? getCatalogBrowser(state, turnSkills.registry) : undefined,
+		usagePrior: turnSkills?.usagePrior,
 		recentSkills: recentSkillHints(state),
 	});
 
@@ -465,6 +462,11 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 	const getRuntimeConfig = (ctx: ExtensionContext, refresh = false): ConfigRecord => {
 		const projectDir = trustedProjectDir(ctx);
 		if (!cachedConfig || cachedConfig.projectDir !== projectDir) {
+			if (cachedConfig) {
+				clearSkillRegistry();
+				frozenUsageHints = undefined;
+				forcedProjection = undefined;
+			}
 			snapshot = undefined;
 			retryAfter = 0;
 			cachedConfig = { projectDir, value: getConfig(projectDir) };
@@ -795,36 +797,28 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		name: "skill_search",
 		label: "Skill Search",
 		description: "Find skills by name or description. If an expected skill is missing, try the descriptions' language or omit query to browse. Filter by shared tags (any/all), page with cursor, or load a skill or resource by exact name.",
-		promptSnippet: "Browse skill cards by tag; load full instructions by exact name",
+		promptSnippet: "Find skills for each part of the task and load by exact name",
 		parameters: SKILL_SEARCH_PARAMS,
 		async execute(_id, params, _signal, _update, ctx) {
-			if (!registry) throw new Error("Skill registry is not initialized.");
 			const state = ensureSnapshot(ctx);
+			if (!turnSkills) throw new Error("Skill registry is not initialized.");
+			const { registry } = turnSkills;
 			if (params.action === "search") {
 				if (state.profile.catalog || params.tags !== undefined || !params.query?.trim()) {
-					// Text search is an explicit recovery route. Tag selection stays with the LLM.
-					// Rank over full source descriptions, then let catalog pagination enforce its byte-stable order.
-					// Correct semantic tags must not disappear merely because the user's language
-					// shares no tokens with English descriptions: catalog browse keeps the selected
-					// bucket complete and appends these matches as a rescue tail. Passing the
-					// matched names alone keeps that tail honest; padding it with every catalog
-					// name would turn a bucket browse into a full-catalog browse.
-					const orderedNames = params.query?.trim() ? rankedSkillNames(registry, params.query, state) : undefined;
-					const page = getCatalogBrowser(state).browse({
+					// The model picks topics. Text only ranks their cards and rescues direct matches elsewhere.
+					const orderedNames = params.query?.trim()
+						? rankSkillNames(registry.skills, params.query, searchOptions(state))
+						: undefined;
+					const page = getCatalogBrowser(state, registry).browse({
 						tags: params.tags, match: params.match, query: params.query,
 						cursor: params.cursor, pageSize: params.pageSize, orderedNames,
 					});
 					return { content: [{ type: "text", text: JSON.stringify(page) }], details: { action: "search", total: page.total } };
 				}
 				const page = registry.search(params.query, {
+					...searchOptions(state),
 					cursor: params.cursor,
 					pageSize: params.pageSize,
-					profile: state.profile,
-					usagePrior: buildUsagePrior(state.usage, {
-						halfLifeDays: state.config.usageHalfLifeDays,
-					}),
-					never: state.config.excludeSkills,
-					fuzzyCandidateLimit: state.config.fuzzyCandidateLimit,
 				});
 				return { content: [{ type: "text", text: JSON.stringify(page) }], details: { action: "search", total: page.total } };
 			}
@@ -840,6 +834,7 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 				recordSkillUsage(ctx, [resource.name]);
 				return { content: [{ type: "text", text: resource.content }], details: { action: "resource", name: resource.name, relativePath: resource.relativePath } };
 			}
+			if (params.action !== "location") throw new TypeError("Unknown skill_search action");
 			const location = registry.locateExact(params.name);
 			recordSkillUsage(ctx, [location.name]);
 			return { content: [{ type: "text", text: location.location }], details: { action: "location", name: location.name } };
@@ -949,8 +944,7 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 			return;
 		}
 		const model = ctx.model;
-		const skills = skillInputs(ctx.getSystemPromptOptions().skills ?? [])
-			.filter(skill => projectDir !== undefined || skill.sourceInfo.scope !== "project");
+		const skills = skillInputs(ctx.getSystemPromptOptions().skills ?? [], projectDir);
 		if (skills.length === 0) {
 			reportInitProgress(ctx, "skill-optimizer: init failed: no model-invocable skills found", "warning");
 			return;
@@ -1337,17 +1331,16 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		if (!isProviderEnabled(config, ctx.model?.provider)) return;
 		const state = ensureSnapshot(ctx);
 		try {
-			const skills = skillInputs(systemPromptOptions.skills);
-			registry = makeSkillRegistry(skills);
-			registrySources = skills.map((skill) => ({ name: skill.name, description: skill.description, location: skill.filePath }));
-			if (state.profile.catalog) getCatalogBrowser(state);
-			registryReady = true;
+			const skills = skillInputs(systemPromptOptions.skills, trustedProjectDir(ctx));
+			const prepared = prepareTurnSkills(skills, state);
+			if (state.profile.catalog) getCatalogBrowser(state, prepared.registry);
+			turnSkills = prepared;
 			maybeShowInitNotice(ctx, state, skills);
 			updateStatus(ctx);
 			return;
 		} catch (error) {
 			// An optional UI/diagnostic failure after preparation must not disable a valid
-			// resolver. A failed build never sets registryReady, so context still fails open.
+			// resolver. A failed build never installs turnSkills, so context still fails open.
 			ctx.ui.notify(`skill-optimizer: AUTO prefetch failed open (${(error as Error).message})`, "warning");
 			return;
 		}
@@ -1387,8 +1380,8 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		const state = ensureSnapshot(ctx);
 		const history = deduplicateHistory(event.messages, state.config.historyDedupMinBytes);
 		const forced = systemPromptOptions?.forceSystemPrompt;
-		// Pi will discard all system patches in a forced run. Only plan against the section
-		// that actually survives, keeping the native transcript roles for overlay selection.
+		// Pi discards system patches in forced runs. A provider projection can still be
+		// rejected, so prepare just the stable catalog and never attach a speculative overlay.
 		const section = forced === undefined ? undefined : getCurrentSystemMessage(event.messages)?.sections?.skills;
 		let forcedSection: string | undefined;
 		if (section && forced?.includes(section) && forced.indexOf(section) === forced.lastIndexOf(section)) {
@@ -1397,7 +1390,7 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 			forcedSection = forced;
 		}
 		const payload = {
-			messages: forced === undefined ? history : history.filter((message) => message.role !== "system"),
+			messages: forced === undefined ? history : [],
 			system: forcedSection,
 		};
 		const transformed = optimizePayload(payload, optimizeConfig(state));
@@ -1420,8 +1413,8 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		};
 		lastCatalogOutcome = forcedProjection ? { mode: "native", reason: "forced-projection-unconfirmed" } : transformed.catalogOutcome;
 		recordSkillSavings(forcedProjection ? 0 : transformed.removedChars);
-		if (registry) {
-			const evidence = collectSkillUsageEvidence(payload, registry.skills.map((skill) => skill.name)).slice(-MAX_SEEN_EVIDENCE);
+		if (turnSkills) {
+			const evidence = collectSkillUsageEvidence({ messages: history }, turnSkills.registry.skills.map((skill) => skill.name)).slice(-MAX_SEEN_EVIDENCE);
 			const names: string[] = [];
 			for (const item of evidence) {
 				if (seenEvidence.has(item.key)) continue;
@@ -1436,11 +1429,8 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		}
 		maybeFlush(ctx);
 		updateStatus(ctx);
-		const messages = transformed.next.messages;
-		if (messages === payload.messages) return history === event.messages ? undefined : { messages: history };
-		if (forced === undefined) return { messages };
-		let index = 0;
-		return { messages: history.map((message) => message.role === "system" ? message : messages[index++]!) };
+		const messages = forced === undefined ? transformed.next.messages : history;
+		return messages === event.messages ? undefined : { messages };
 	});
 
 	pi.on("agent_end", () => { forcedProjection = undefined; });
@@ -1498,12 +1488,9 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 			? AbortSignal.any([parentSignal, outputWorkController.signal])
 			: outputWorkController.signal;
 		const request = latestPrompt;
-		const details = event.details && typeof event.details === "object"
-			? event.details as Record<string, unknown> : {};
-		// Pi already supplies native pagination or a full-output file for these results.
-		if (typeof details.fullOutputPath === "string"
-			|| (details.truncation as { truncated?: unknown } | undefined)?.truncated === true) return;
-		const rtkHandled = details.rtkHandled === true || details.reducedBy === "rtk";
+		const owner = outputOwner(event.details);
+		if (owner === "pi") return;
+		const rtkHandled = owner === "rtk";
 		const command = typeof event.input.command === "string" ? event.input.command : "";
 		let changed = false;
 		let removedChars = 0;
@@ -1603,7 +1590,7 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 				}
 				return;
 			}
-			const skills = skillInputs(ctx.getSystemPromptOptions().skills ?? []);
+			const skills = skillInputs(ctx.getSystemPromptOptions().skills ?? [], trustedProjectDir(ctx));
 			if (command === "audit") {
 				const report = auditSkillDescriptions(skills.map((skill) => ({
 					name: skill.name,
@@ -1628,9 +1615,7 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 			const { path: statsPath, base } = ensureStatsBase();
 			const saved = addSavings(base.savings, pendingStats.get(statsPath)?.savings ?? EMPTY_SAVINGS);
 			const cache = addProviderCacheTelemetry(base.cache, pendingStats.get(statsPath)?.cache ?? EMPTY_PROVIDER_CACHE_TELEMETRY);
-			const prior = Object.entries(buildUsagePrior(state.usage, {
-				halfLifeDays: state.config.usageHalfLifeDays,
-			})).slice(0, 8).map(([name]) => name);
+			const prior = Object.keys(currentUsagePrior(state)).slice(0, 8);
 			const configPaths = getConfigPaths(trustedProjectDir(ctx));
 			const profilePaths = getProfilePaths(trustedProjectDir(ctx));
 			const lines = [

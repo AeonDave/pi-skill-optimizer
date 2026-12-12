@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { DEFAULT_CONFIG } from "../src/config.ts";
+import { optimizePayload } from "../src/optimize.ts";
 import {
 	buildUsagePrior,
 	collectSkillUsageEvidence,
@@ -28,6 +30,22 @@ test("usage records preserve prototype-colliding skill names without inherited c
 	const restored = normalizeUsageFile(JSON.parse(JSON.stringify({ skills: merged })));
 	assert.deepEqual(restored, merged);
 	assert.equal(Object.getPrototypeOf(restored), Object.prototype);
+});
+
+test("replaying a prefetched turn cannot turn suggestions into usage evidence", () => {
+	const names = ["alpha", "beta", "gamma", "delta"];
+	const system = "<available_skills>" + names.map((name) =>
+		`<skill><name>${name}</name><description>${"Check gamma. ".repeat(100)}</description><location>/${name}</location></skill>`
+	).join("") + "</available_skills>";
+	const config = { ...DEFAULT_CONFIG, alwaysSkills: ["beta"], prefetchMax: 1, prefetchMin: 1, prefetchTarget: 1 };
+	for (const content of ["Check /skill:alpha", "Check /skill:alpha\r\n"]) {
+		const source = { system, messages: [{ role: "user", content }] };
+		const result = optimizePayload(source, config);
+		assert.ok(result.next.messages[0].content.includes("<name>beta</name>"));
+		const baseline = collectSkillUsageEvidence(source, names);
+		assert.deepEqual(baseline.map((item) => item.name), ["alpha"]);
+		assert.deepEqual(collectSkillUsageEvidence(result.next, names), baseline);
+	}
 });
 
 test("usage evidence is stable across provider loops and distinct per event", () => {

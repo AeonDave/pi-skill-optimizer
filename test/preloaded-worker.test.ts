@@ -46,7 +46,7 @@ test("native Pi grants can keep a deferred MCP tool callable without permitting 
 	}
 });
 
-test("Pi owns MCP schema promotion, exclusions, and codemode API calls", async () => {
+test("Pi owns pending MCP namespaces, schema promotion, and codemode calls", { timeout: 20_000 }, async () => {
 	const root = await mkdtemp(join(tmpdir(), "sko-native-mcp-"));
 	const previous = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = root;
@@ -56,6 +56,12 @@ test("Pi owns MCP schema promotion, exclusions, and codemode API calls", async (
 		const excludedTool = "mcp__tickets__excluded";
 		const inputSchema = { type: "object", properties: {} };
 		const calls: Array<{ name: string; arguments: unknown }> = [];
+		const connection = Promise.withResolvers<void>();
+		const filePath = join(root, "SKILL.md");
+		await writeFile(filePath, "Triage ticket severity and record the reason.\n");
+		const skill: Skill = { name: "ticket-triage", description: "Triage tickets by severity, with a record of the reason. ".repeat(12).trim(),
+			filePath, baseDir: root, disableModelInvocation: false,
+			sourceInfo: { path: filePath, source: "cli", scope: "temporary", origin: "top-level" } };
 		type Transport = ReturnType<McpTransportFactory>;
 		const createTransport = (): Transport => {
 			let receive: Parameters<Transport["onMessage"]>[0] = () => {};
@@ -72,6 +78,7 @@ test("Pi owns MCP schema promotion, exclusions, and codemode API calls", async (
 								serverInfo: { name: "tickets", version: "1" }, capabilities: { tools: {} } };
 							break;
 						case "tools/list":
+							await connection.promise;
 							result = { tools: [
 								{ name: "list", description: "List tickets", inputSchema },
 								{ name: "lookup", description: "Lookup tickets", inputSchema: { ...inputSchema, properties: { "$reference": { type: "string" } } } },
@@ -94,11 +101,17 @@ test("Pi owns MCP schema promotion, exclusions, and codemode API calls", async (
 		const fixture: ExtensionFactory = (pi) => {
 			pi.registerMcpServer("tickets", { command: "in-memory-fixture", exposure: "deferred" });
 			pi.registerTool({ name: "catalog_report", label: "Catalog report", description: "List catalog report entries", parameters: Type.Object({}),
-				async execute() { return { content: [{ type: "text", text: "active catalog report" }], details: {} }; } });
+				async execute() {
+					// The script must start and reach this unrelated tool before MCP finishes connecting.
+					assert.ok(pi.getPendingNamespaces().some(({ namespace }) => namespace.name === "mcp__tickets"));
+					connection.resolve();
+					return { content: [{ type: "text", text: "active catalog report" }], details: {} };
+				} });
 		};
 		const settings = SettingsManager.inMemory({ codemode: { mode: "only" }, retry: { enabled: false }, compaction: { enabled: false } });
 		const loader = new DefaultResourceLoader({ cwd: root, agentDir: root, settingsManager: settings,
 			noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+			skillsOverride: () => ({ skills: [skill], diagnostics: [] }),
 			extensionFactories: [optimizer, fixture, createCodemodeExtension(), createToolSearchExtension(), createMcpExtension({ createTransport })] });
 		await loader.reload();
 		const modelRuntime = await ModelRuntime.create({ authPath: join(root, "auth.json"), modelsPath: null, modelsStorePath: join(root, "models.json"), refreshOnCreate: false, allowModelNetwork: false });
@@ -107,18 +120,29 @@ test("Pi owns MCP schema promotion, exclusions, and codemode API calls", async (
 		await modelRuntime.setRuntimeApiKey("native-mcp-offline", "offline");
 		const results: string[] = [];
 		faux.setResponses([
-			fauxAssistantMessage(fauxToolCall("optimizer_tool_search", { query: "Lookup tickets" }), { stopReason: "toolUse" }),
 			(context) => {
-				const result = context.messages.findLast((message) => message.role === "toolResult");
-				if (result?.role === "toolResult") results.push(contentText(result.content));
-				return fauxAssistantMessage(fauxToolCall("tool_search", { query: "tickets" }), { stopReason: "toolUse" });
+				const sections = getCurrentSystemMessage(context.messages)?.sections;
+				assert.match(sections?.skills ?? "", /skill-optimizer:auto:v2/);
+				assert.match(sections?.codemode ?? "", /mcp__tickets.*connecting/);
+				assert.doesNotMatch(sections?.mcp_servers ?? "", /tickets/);
+				return fauxAssistantMessage(fauxToolCall("optimizer_tool_search", { query: "Lookup tickets" }), { stopReason: "toolUse" });
 			},
 			(context) => {
 				const result = context.messages.findLast((message) => message.role === "toolResult");
 				if (result?.role === "toolResult") results.push(contentText(result.content));
-				return fauxAssistantMessage(fauxToolCall("codemode", { code:
-					'const apiInfo = await api("tickets"); const ticket = await tools.mcp.tickets.lookup({"$reference":"ABC"}); const catalog = await tools.catalog_report({}); return { apiInfo, ticket, catalog };',
+				return fauxAssistantMessage(fauxToolCall("codemode", { code: `
+					const lookup = api("tickets");
+					const catalog = await tools.catalog_report({});
+					const apiInfo = await lookup;
+					const ticket = await tools.mcp.tickets.lookup({ "$reference": "ABC" });
+					return { apiInfo, ticket, catalog };
+				`,
 				}), { stopReason: "toolUse" });
+			},
+			(context) => {
+				const result = context.messages.findLast((message) => message.role === "toolResult");
+				if (result?.role === "toolResult") results.push(contentText(result.content));
+				return fauxAssistantMessage(fauxToolCall("tool_search", { query: "tickets" }), { stopReason: "toolUse" });
 			},
 			(context) => {
 				const result = context.messages.findLast((message) => message.role === "toolResult");
@@ -128,26 +152,31 @@ test("Pi owns MCP schema promotion, exclusions, and codemode API calls", async (
 		]);
 		const { session } = await createAgentSession({ cwd: root, agentDir: root, model: faux.models[0], modelRuntime,
 			settingsManager: settings, resourceLoader: loader, sessionManager: SessionManager.inMemory(root),
-			tools: ["optimizer_tool_search", "codemode", "tool_search", "catalog_report"], excludeTools: [excludedTool],
+			tools: ["read", "skill_search", "optimizer_tool_search", "codemode", "tool_search", "catalog_report"], excludeTools: [excludedTool],
 		});
 		try {
 			await session.bindExtensions({});
-			await session.prompt("Lookup tickets from the issue tracker.");
-			assert.equal(faux.state.callCount, 4);
+			await session.prompt("Hello.");
+			const lastReply = session.messages.findLast((message) => message.role === "assistant");
+			assert.equal(faux.state.callCount, 4, lastReply?.role === "assistant" ? lastReply.errorMessage : undefined);
 			assert.deepEqual(JSON.parse(results[0]!).activated, []);
 			assert.ok(!results[0]!.includes(scriptTool));
-			assert.ok(results[1]!.includes(safeTool), JSON.stringify({ results, tools: session.getAllTools().map(({ name }) => name), calls }));
-			assert.ok(!results[1]!.includes(scriptTool));
-			assert.match(results[2]!, /ticket ABC/);
-			assert.match(results[2]!, /active catalog report/);
-			assert.match(results[2]!, /\$reference/);
-			assert.doesNotMatch(results[2]!, /excluded/);
+			assert.match(results[1]!, /ticket ABC/);
+			assert.match(results[1]!, /active catalog report/);
+			assert.match(results[1]!, /\$reference/);
+			assert.doesNotMatch(results[1]!, /excluded/);
+			assert.ok(results[2]!.includes(safeTool), JSON.stringify({ results, tools: session.getAllTools().map(({ name }) => name), calls }));
+			assert.ok(!results[2]!.includes(scriptTool));
 			assert.deepEqual(calls, [{ name: "lookup", arguments: { "$reference": "ABC" } }]);
 			assert.ok(session.getActiveToolNames().includes(safeTool));
 			assert.ok(!session.getActiveToolNames().includes(scriptTool));
 			assert.ok(session.getCallableToolNames().includes(scriptTool));
 			assert.ok(!session.getAllTools().some(({ name }) => name === excludedTool));
-		} finally { await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); session.dispose(); }
+		} finally {
+			connection.resolve();
+			await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+			session.dispose();
+		}
 	} finally {
 		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous;
 		await rm(root, { recursive: true, force: true });

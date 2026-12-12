@@ -63,7 +63,14 @@ export async function reduceToolOutput(
 		}
 	}
 	if (!reduction.reduced) return result;
-	const render = (id: string): string => `${reduction.text}\n[skill-optimizer:${strategy}; full=${id}]`;
+	const render = (id: string): string => {
+		const marker = `[skill-optimizer:${strategy}; full=${id}]`;
+		// The columnar encoder emits one compact JSON object. Add the receipt inside
+		// its closing brace without parsing the table again for both savings checks.
+		return strategy === "columnar"
+			? `${reduction.text.slice(0, -1)},"$recovery":${JSON.stringify(marker)}}`
+			: `${reduction.text}\n${marker}`;
+	};
 	if (!hasMinimumSavings(fromBytes, utf8ByteLength(render(`sko:${"0".repeat(43)}`)), config.minSavingsBytes, config.minSavingsRatio)) return result;
 	ports.signal.throwIfAborted();
 	const archive = ports.archive(text);

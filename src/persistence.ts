@@ -7,6 +7,7 @@
  * merge process-local deltas into the latest snapshot while holding the lock.
  */
 
+import { isUtf8 } from "node:buffer";
 import { createHash, randomBytes } from "node:crypto";
 import {
 	closeSync,
@@ -158,11 +159,11 @@ function publishCompleteLock(lockPath: string, token: string): boolean {
 function acquireLock(path: string): { lockPath: string; token: string } {
 	mkdirSync(dirname(path), { recursive: true });
 	const lockPath = `${path}.lock`;
-	const deadline = Date.now() + LOCK_WAIT_MS;
+	const deadline = performance.now() + LOCK_WAIT_MS;
 	while (true) {
 		const token = `${process.pid}:${Date.now()}:${randomBytes(12).toString("hex")}`;
 		if (publishCompleteLock(lockPath, token)) return { lockPath, token };
-		if (Date.now() >= deadline) {
+		if (performance.now() >= deadline) {
 			throw new Error(
 				`timed out waiting for file lock: ${lockPath}. If the lock is stale or corrupt, confirm no optimizer process is using it, then remove the lock file and retry.`,
 			);
@@ -440,7 +441,11 @@ function readArchiveExpiry(metadataPath: string, legacyMtimeMs?: number): Archiv
 	}
 	if (!info.isFile() || info.isSymbolicLink()) return { valid: false, expiresAt: 0 };
 	let parsed: unknown;
-	try { parsed = JSON.parse(readFileSync(metadataPath, "utf8")) as unknown; }
+	try {
+		const bytes = readFileSync(metadataPath);
+		if (!isUtf8(bytes)) return { valid: false, expiresAt: 0 };
+		parsed = JSON.parse(bytes.toString("utf8")) as unknown;
+	}
 	catch { return { valid: false, expiresAt: 0 }; }
 	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { valid: false, expiresAt: 0 };
 	const metadata = parsed as { version?: unknown; expiresAt?: unknown };
@@ -544,7 +549,7 @@ function resolveArchivedOutput(directory: string, digest: string, now: number): 
 				return undefined;
 			}
 			const stored = readFileSync(path);
-			if (outputDigest(stored) !== digest) return undefined;
+			if (outputDigest(stored) !== digest || !isUtf8(stored)) return undefined;
 			return stored.toString("utf8");
 		});
 	} catch {

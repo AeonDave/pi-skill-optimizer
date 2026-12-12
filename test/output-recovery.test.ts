@@ -17,6 +17,16 @@ test("adjacent recovery pages concatenate to the byte-identical original", () =>
 	assert.equal(pages[0].totalLines, 5);
 });
 
+test("recovery counts the complete tail while returning only the requested mixed-ending page", () => {
+	const text = "a\n\r\nb\r".repeat(40_000);
+	assert.deepEqual(sliceOutputLines(text, 60_002, 2), {
+		text: "\r\nb\r", startLine: 60_002, lineCount: 2, totalLines: 120_001,
+	});
+	assert.deepEqual(sliceOutputLines(text, 120_001, 2), {
+		text: "", startLine: 120_001, lineCount: 1, totalLines: 120_001,
+	});
+});
+
 test("recovery beyond EOF is empty rather than silently repeating the last line", () => {
 	assert.deepEqual(sliceOutputLines("first\nlast", 8, 4), {
 		text: "", startLine: 8, lineCount: 0, totalLines: 2,

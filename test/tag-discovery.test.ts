@@ -20,6 +20,23 @@ const profile = {
   }])) },
 };
 
+test("a fresh install exposes every name without init, and a partial init keeps the others discoverable", () => {
+  const user = { role: "user", content: "設計を見直してください" };
+  const payload = { system, messages: [user] };
+  const fresh = optimizePayload(payload, DEFAULT_CONFIG);
+  assert.match(fresh.next.system, /<skill_index /);
+  assert.doesNotMatch(fresh.next.system, /<skill_directory /);
+  const names = fresh.next.system.split("\n").filter((line) => line.startsWith("catalog-example-")).map((line) => line.split("\t")[0]);
+  assert.deepEqual(names, skills.map(({ name }) => name));
+  assert.equal(fresh.next.messages[0], user);
+
+  const cards = Object.fromEntries(Object.entries(profile.catalog.cards).slice(0, 1));
+  const partial = optimizePayload(payload, { ...DEFAULT_CONFIG, profile: { ...profile, catalog: { ...profile.catalog, cards } } });
+  assert.match(partial.next.system, /total="300" unclassified="299"/);
+  assert.match(partial.next.system, /architecture\t[^\n]+\t1\n/);
+  assert.equal(partial.next.messages[0], user);
+});
+
 test("initialized tag discovery replaces the linear catalog without selecting skills for the LLM", () => {
   const user = { role: "user", content: "Separiamo dominio e infrastruttura senza rompere i test" };
   const result = optimizePayload({ system, messages: [user] }, { ...DEFAULT_CONFIG, profile });

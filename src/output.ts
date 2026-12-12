@@ -13,7 +13,9 @@ export const OUTPUT_LINE_SEPARATOR = /\r\n|\n|\r/;
 /** Evidence that may not be discarded by either reduction strategy. */
 export const DEFAULT_OUTPUT_PATTERNS: readonly RegExp[] = [
 	/\b(error|errors|errno|failed|failure|fatal|panic|exception|traceback|stack\s?trace|denied|refused|cannot|unable|timed?\s?out|segfault|core dumped|assert(ion)?)\b/i,
-	/\b(warning|warn|deprecat)\b/i,
+	/\b(warning|warn|deprecat(?:ed|ion)?)\b/i,
+	// Match a diagnostic class once per identifier, even on long generated names containing '$'.
+	/(?<![\w$])[A-Z$][\w$]*(?:Error|Warning|Exception)(?:\s*[:\[]|$)/,
 	/^\s*at\s+\S/, // JavaScript and similar stack frames
 	/^\s*(?:Caused by:|npm\s+ERR!|error\[E\d+\])/i,
 	/\b(?:E\d{2,}|ENOENT|EACCES|EPERM|ECONNRESET|ECONNREFUSED|ETIMEDOUT)\b/,
@@ -204,17 +206,26 @@ export function hasMinimumSavings(fromBytes: number, toBytes: number, minBytes: 
 
 /** True when a registered command looks like it comes from an RTK extension. */
 export function isRtkSource(name: string, path: string, source: string): boolean {
-	return /rtk/i.test(path) || /rtk/i.test(source) || /\brtk\b/i.test(name);
+	return [name, path, source].some((value) => /(?:^|[^a-z0-9])rtk(?:[^a-z0-9]|$)/i.test(value));
 }
 
-/** Best-effort program name of a shell command. */
+/** Best-effort initial program, including common launchers and quoted executable paths. */
 export function commandProgram(command: string): string {
-	let s = command.trim();
-	s = s.replace(/^(?:\s*[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)\s+)+/, "");
-	const tokens = s.split(/\s+/).filter(Boolean);
-	let prog = tokens[0] ?? "";
-	if (["sudo", "env", "command", "time", "nice", "nohup"].includes(prog) && tokens[1]) prog = tokens[1];
-	return prog.replace(/^.*[\\/]/, "").toLowerCase().replace(/\.exe$/, "");
+	const words = command.trimStart().replace(/^&\s*/, "").matchAll(/(?:[^\s"'|;&]+|"[^"]*"|'[^']*')+/g);
+	let launcher = "";
+	for (const [word] of words) {
+		if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) continue;
+		if (launcher && word.startsWith("-")) {
+			if ((launcher === "sudo" && ["-u", "-g", "-D", "--user", "--group", "--chdir"].includes(word))
+				|| (launcher === "env" && ["-u", "-C", "--unset", "--chdir"].includes(word))
+				|| (launcher === "nice" && word === "-n")) words.next();
+			continue;
+		}
+		const program = word.replace(/^["']|["']$/g, "").replace(/^.*[\\/]/, "").toLowerCase().replace(/\.exe$/, "");
+		if (!["sudo", "env", "command", "time", "nice", "nohup"].includes(program)) return program;
+		launcher = program;
+	}
+	return launcher;
 }
 
 /** True when the command's program is in the extract-exclusion list. */
@@ -334,14 +345,16 @@ function lineCounts(lines: readonly string[]): Map<string, number> {
 
 function stripOuterEmptyLines(text: string): string[] {
 	const lines = text.split(OUTPUT_LINE_SEPARATOR);
-	while (lines[0] === "") lines.shift();
-	while (lines.at(-1) === "") lines.pop();
-	return lines;
+	let start = 0;
+	let end = lines.length;
+	while (start < end && lines[start] === "") start++;
+	while (end > start && lines[end - 1] === "") end--;
+	return start === 0 && end === lines.length ? lines : lines.slice(start, end);
 }
 
-function extractionIsVerbatim(originalLines: readonly string[], extractedLines: readonly string[]): boolean {
-	const remaining = lineCounts(originalLines);
-	for (const line of extractedLines) {
+function containsLineOccurrences(lines: readonly string[], required: readonly string[]): boolean {
+	const remaining = lineCounts(lines);
+	for (const line of required) {
 		const count = remaining.get(line) ?? 0;
 		if (count === 0) return false;
 		remaining.set(line, count - 1);
@@ -359,14 +372,8 @@ function extractionPreservesOrder(originalLines: readonly string[], extractedLin
 	return true;
 }
 
-function extractionHasEvidence(extractedLines: readonly string[], evidenceLines: readonly string[]): boolean {
-	const remaining = lineCounts(extractedLines);
-	for (const line of evidenceLines) {
-		const count = remaining.get(line) ?? 0;
-		if (count === 0) return false;
-		remaining.set(line, count - 1);
-	}
-	return true;
+function extractionPatterns(options: ExtractValidationOptions): readonly RegExp[] {
+	return [...(options.smartOptions?.patterns ?? []), ...(options.protectedPatterns ?? [])];
 }
 
 function fallbackExtraction(
@@ -374,13 +381,9 @@ function fallbackExtraction(
 	reason: ExtractRejectionReason,
 	options: ExtractValidationOptions,
 ): ExtractValidationResult {
-	const additional = [
-		...(options.smartOptions?.patterns ?? []),
-		...(options.protectedPatterns ?? []),
-	];
 	const smart = reduceOutput(original, {
 		...options.smartOptions,
-		patterns: additional,
+		patterns: extractionPatterns(options),
 		minSavingsBytes: options.minSavingsBytes ?? options.smartOptions?.minSavingsBytes,
 		minSavingsRatio: options.minSavingsRatio ?? options.smartOptions?.minSavingsRatio,
 	});
@@ -404,11 +407,11 @@ export function validateExtractedOutput(
 	const fromBytes = utf8ByteLength(original);
 	const extractedLines = stripOuterEmptyLines(extracted);
 	if (extractedLines.length === 0) return fallbackExtraction(original, "empty-extraction", options);
-	if (!extractionIsVerbatim(originalLines, extractedLines)) return fallbackExtraction(original, "non-verbatim-line", options);
+	if (!containsLineOccurrences(originalLines, extractedLines)) return fallbackExtraction(original, "non-verbatim-line", options);
 	if (!extractionPreservesOrder(originalLines, extractedLines)) return fallbackExtraction(original, "out-of-order-line", options);
 
-	const evidence = protectedEvidenceLines(original, options.protectedPatterns);
-	if (!extractionHasEvidence(extractedLines, evidence)) {
+	const evidence = protectedEvidenceLines(original, extractionPatterns(options));
+	if (!containsLineOccurrences(extractedLines, evidence)) {
 		return fallbackExtraction(original, "missing-protected-evidence", options);
 	}
 
@@ -453,8 +456,10 @@ export interface ColumnarJsonResult {
 	columns: number;
 }
 
+const COLUMNAR_JSON_FORMAT = "columnar-json-v1";
+
 interface ColumnarJsonV1 {
-	$format: "columnar-json-v1";
+	$format: typeof COLUMNAR_JSON_FORMAT;
 	rows: number;
 	keys: string[];
 	columns: unknown[][];
@@ -562,13 +567,6 @@ function countParsedKeys(value: unknown, depth = 0): number {
 	return total;
 }
 
-function matchesOutputPattern(text: string, pattern: RegExp): boolean {
-	pattern.lastIndex = 0;
-	const matched = pattern.test(text);
-	pattern.lastIndex = 0;
-	return matched;
-}
-
 /** Decode only the self-describing lossless columnar format emitted below. */
 export function decodeColumnarJson(text: string): unknown[] | undefined {
 	let value: unknown;
@@ -580,7 +578,7 @@ export function decodeColumnarJson(text: string): unknown[] | undefined {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
 	const encoded = value as Partial<ColumnarJsonV1>;
 	const rowCount = encoded.rows;
-	if (encoded.$format !== "columnar-json-v1"
+	if (encoded.$format !== COLUMNAR_JSON_FORMAT
 		|| typeof rowCount !== "number"
 		|| !Number.isInteger(rowCount)
 		|| rowCount < 0
@@ -616,8 +614,9 @@ export function reduceJsonArrayColumnar(text: string, options: ColumnarJsonOptio
 		rows: 0,
 		columns: 0,
 	});
-	if (protectedEvidenceLines(text).length > 0
-		|| (options.protectedPatterns ?? []).some((pattern) => matchesOutputPattern(text, pattern))) return original();
+	// Most large tool results are logs. Avoid scanning every line twice before smart reduction.
+	if (!/^\s*\[/.test(text) || protectedEvidenceLines(text, options.protectedPatterns, 1).length > 0
+		|| matchesAny(text, options.protectedPatterns ?? [])) return original();
 
 	let parsed: unknown;
 	try {
@@ -639,7 +638,7 @@ export function reduceJsonArrayColumnar(text: string, options: ColumnarJsonOptio
 	const parsedKeys = countParsedKeys(parsed);
 	if (parsedKeys < 0 || countJsonKeyTokens(text) !== parsedKeys) return original();
 	const encoded: ColumnarJsonV1 = {
-		$format: "columnar-json-v1",
+		$format: COLUMNAR_JSON_FORMAT,
 		rows: records.length,
 		keys,
 		columns: keys.map((key) => records.map((record) => record[key])),
@@ -680,9 +679,21 @@ export function matchesOutputTool(toolName: string, outputTools: readonly string
 	return outputTools.some((pattern) => pattern.length > 0 && wildcardMatch(toolName, pattern));
 }
 
+/** Keep Pi's limit notices and RTK's own summaries visible on both live and replayed results. */
+export function outputOwner(details: unknown): "pi" | "rtk" | undefined {
+	if (!details || typeof details !== "object") return undefined;
+	const info = details as Record<string, unknown>;
+	if (typeof info.fullOutputPath === "string"
+		|| (info.truncation as { truncated?: unknown } | undefined)?.truncated === true
+		|| typeof info.matchLimitReached === "number" || info.linesTruncated === true
+		|| typeof info.entryLimitReached === "number" || typeof info.resultLimitReached === "number") return "pi";
+	return info.rtkHandled === true || info.reducedBy === "rtk" ? "rtk" : undefined;
+}
+
 /** Recognize outputs already replaced by this extension, history dedup, or RTK. */
 export function isKnownReducedOutput(text: string): boolean {
-	return text.includes("[skill-optimizer:")
+	return text.startsWith(`{"$format":"${COLUMNAR_JSON_FORMAT}",`)
+		|| /^\[skill-optimizer:[^\r\n\]]*\]$/m.test(text)
 		|| /^\[duplicate tool result; same-as=htr:[A-Za-z0-9_-]{43}\]$/m.test(text)
 		|| /^\[rtk(?::|\])/im.test(text);
 }

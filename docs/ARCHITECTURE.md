@@ -24,7 +24,11 @@ exact loading and request rewriting therefore use the same final skill set.
 Custom preloaded instructions remain opaque. Config refresh occurs at session
 and agent start and explicit commands; profiles and usage are session snapshots,
 refreshed by explicit commands and after init. Provider and tool hot hooks do not
-reread those files.
+reread those files. When workspace trust changes, an old project registry can
+no longer serve loads. Init, audit and the next registry exclude project skills
+in an untrusted workspace. Explicit searches see new usage evidence immediately.
+Automatic prefetch freezes the usage prior for the turn so loading a skill
+cannot change the prefix of the next request in that turn.
 
 This keeps shared rules in their domain modules without a generic utility layer
 or an interface for every function. Initialization remains one checkpointed use
@@ -101,11 +105,19 @@ session teardown also clears the widget and its timer. See the
 
 AUTO extracts intent only from genuine human text in Anthropic, OpenAI Chat and Responses, Gemini, Mistral, and Pi's structured `pi-messages` request shapes. A catalog may live in a system or developer block, but neither is treated as human intent. Assistant text, tool or function results, injected context, image metadata, and empty input cannot create a ranking signal.
 
-Pi 1.9.1 supplies the transcript and its incremental prompt patches to `context_with_system`. AUTO can replace the native `skills` section. Project instructions, `codemode`, `mcp_servers` and the model identity section retain their own bytes, including any catalog examples they contain. Pi owns model-switch patches. An unchanged catalog retains its stable base across turns and model changes. Native `custom`, `bashExecution`, `branchSummary`, `compactionSummary` and `toolResult` entries preserve their provenance. Only a `before_agent_start` with `messageType: "user"` updates the last human prompt used for output extraction and tool routing.
+Pi supplies the transcript and its incremental prompt patches to `context_with_system`. AUTO can replace the native `skills` section. Project instructions, `codemode`, `mcp_servers` and the model identity section retain their own bytes, including any catalog examples they contain. Pi owns model-switch patches. An unchanged catalog retains its stable base across turns and model changes. Native `custom`, `bashExecution`, `branchSummary`, `compactionSummary` and `toolResult` entries preserve their provenance. Only a `before_agent_start` with `messageType: "user"` updates the last human prompt used for output extraction and tool routing.
 
-If another extension explicitly returns `systemPrompt`, Pi projects that text after `context_with_system`. AUTO checks for a unique copy of the effective native skills section in that text or a standalone native catalog. It prepares the substitution and any no-card prefetch while Pi still exposes the original human and custom roles. The `before_provider_request` hook replaces the exact source section in a provider system field and leaves user messages and tool schemas alone. Ordinary structured requests skip this second pass. Request-local transformations leave the persisted transcript intact.
+If another extension explicitly returns `systemPrompt`, Pi projects that text after `context_with_system`. AUTO prepares only the stable substitution. A forced request omits the prefetch overlay because Pi can discard the projection after user messages have been prepared. The `before_provider_request` hook rechecks workspace trust and resolver ownership and replaces a unique occurrence of the native section across provider system fields. Ordinary structured requests skip this second pass. Request-local transformations leave the persisted transcript intact.
 
-In the compatible no-card path, ranking uses exact matching, BM25F, bounded name and alias typo recovery, reciprocal-rank fusion, diversity, profile evidence, and decayed usage evidence. It scores full source descriptions, then appends a bounded set of verbatim skill names and descriptions (not the full `SKILL.md` instructions) to the latest human block. That legacy overlay is separate from the stable prefix, fingerprinted, idempotent, and omitted when there is no valid target. Current catalog mode has no automatic lexical overlay.
+Without cards, the [local ranker](RANKING.md) scores full source descriptions,
+then appends a bounded set of skill names and descriptions to the latest human
+block. That overlay is separate from the stable prefix and omitted when there
+is no valid target. Replaying a request excludes the generated suffix from both
+ranking and usage. Current catalog mode has no automatic lexical overlay.
+The bounded analysis cache stores BM25F contributions by term and skill.
+Catalog and profile query fingerprints determine when to rebuild them.
+Savings accounting compares changed JSON strings and skips unchanged message
+objects. A shape change keeps the original request.
 
 The resolver labels prefetch as discovery metadata, not loaded instructions or usage evidence.
 Diagnostics count only overlays actually inserted. Usage follows explicit human mentions and skill
@@ -140,7 +152,7 @@ Property collections within budget keep their canonical key order.
 
 Selection is recalculated before each agent run. Used tools and explicit search activations stay active within the current baseline. The optimizer observes Pi's active set, including changes made by later run-start handlers. An external removal establishes a new baseline and stops discovery of previously inactive extension tools. Additive Pi activations are retained. An unchanged active set contains no evidence of a separate permission change. Host exclusions and call-time permission checks remain authoritative.
 
-Optimizer search can also reach extension tools registered with `deferred` or `codemode` exposure before an external narrowing. Native MCP tools stay under Pi's discovery and schema policy. The optimizer preserves active MCP tools and Pi's `tool_search`. Pi's native search can declare eligible deferred MCP tools, while codemode can find and call MCP schemas that Pi keeps out of provider declarations.
+Optimizer search can also reach extension tools registered with `deferred` or `codemode` exposure before an external narrowing. Native MCP tools stay under Pi's discovery and schema policy. The optimizer preserves active MCP tools and Pi's `tool_search`. Pi's native search can declare eligible deferred MCP tools, while codemode can find and call MCP schemas that Pi keeps out of provider declarations. Pi lists connecting MCP namespaces in the `codemode` section when available. Codemode waits when a script addresses a pending namespace. Optimizer search works without waiting for those connections.
 
 See Pi's [extension and dynamic-tool API](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md).
 
@@ -148,7 +160,7 @@ See Pi's [extension and dynamic-tool API](https://github.com/earendil-works/pi/b
 
 The default `smart` reducer is deterministic and UTF-8 byte-aware. It preserves protected evidence and accepts a reduction only when the complete returned representation clears both configured saving thresholds. Size and line settings trigger reduction; they are not hard output caps. Protected evidence may make the returned result exceed them.
 
-Homogeneous JSON object arrays may use a lossless columnar form after an exact internal round trip. With `outputMode: "extract"` and an explicit `outputModel`, sufficiently large text may first use model-assisted extraction. Extracted content must be an ordered verbatim subsequence, retain protected evidence, and provide material savings. Rejection falls back to smart reduction, then to the original.
+Homogeneous JSON object arrays may use a lossless columnar form after an exact internal round trip. Its `$recovery` field keeps the receipt inside the JSON object. With `outputMode: "extract"` and an explicit `outputModel`, sufficiently large text may first use model-assisted extraction. Extracted content must be an ordered verbatim subsequence, retain protected evidence, and provide material savings. Rejection falls back to smart reduction, then to the original.
 
 Before AUTO returns any reduced result, it stores the complete original in a local, immutable, content-addressed archive. Provider-visible recovery text contains only an opaque identifier. The model-only `retrieve_output` tool verifies and resolves that identifier with bounded line access. When Pi hides or removes that declaration, new output and history remain verbatim.
 

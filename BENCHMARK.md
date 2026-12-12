@@ -1,6 +1,6 @@
 # AUTO benchmark
 
-## Complete first request on Pi 1.9.1
+## Complete first request on Pi 1.10.0
 
 `npm run bench:request` launches the actual Pi CLI against a loopback provider.
 The three runs use the same skill files, working directory, model, host tools and user
@@ -9,19 +9,19 @@ The third run adds synthetic topic cards to the isolated optimizer profile.
 
 | Installed skills | Stock Pi | Optimizer defaults | With prepared cards |
 | ---: | ---: | ---: | ---: |
-| 1 | 6,226 B | 8,095 B | 8,095 B |
-| 8 | 8,487 B | 8,914 B | 8,518 B |
-| 128 | 47,395 B | 15,920 B | 8,528 B |
-| 512 | 172,195 B | 17,706 B | 8,528 B |
+| 1 | 6,298 B | 8,153 B | 8,153 B |
+| 8 | 8,559 B | 8,972 B | 8,327 B |
+| 128 | 47,467 B | 15,978 B | 8,333 B |
+| 512 | 172,267 B | 17,764 B | 8,333 B |
 
 Measured on Windows with Node 26.3.0. Temporary path length affects byte counts.
-The declared tools alone occupy 2,841 B with stock Pi and 4,489 B with the plugin
+The declared tools alone occupy 2,841 B with stock Pi and 4,478 B with the plugin
 in this fixture. The sample cards share one topic. More topics increase directory
 size, and browsing or loading a skill adds subsequent requests. The experiment
 measures the first turn and excludes card generation. It supplies no provider
 billing, cache-hit or real-task relevance measurements.
 
-## Complete skill lookup on Pi 1.9.1
+## Complete skill lookup on Pi 1.10.0
 
 The same command also asks for a verification label present only in a skill body.
 Every trial starts with a fresh agent directory, so an earlier lookup cannot reveal
@@ -33,16 +33,110 @@ request body, tool schema and repeated message up to that answer.
 
 | Skills | Stock Pi | Default optimizer | Prepared topic cards |
 | ---: | ---: | ---: | ---: |
-| 1 | 13,111 B · 2 requests | 16,795 B · 2 | 16,781 B · 2 |
-| 8 | 17,633 B · 2 | 21,317 B · 2 | 17,627 B · 2 |
-| 128 | 95,449 B · 2 | 36,351 B · 2 | 32,948 B · 3 |
-| 512 | 345,049 B · 2 | 39,923 B · 2 | 32,948 B · 3 |
+| 1 | 13,255 B · 2 requests | 16,911 B · 2 | 16,897 B · 2 |
+| 8 | 17,777 B · 2 | 21,433 B · 2 | 17,245 B · 2 |
+| 128 | 95,593 B · 2 | 36,467 B · 2 | 32,363 B · 3 |
+| 512 | 345,193 B · 2 | 40,039 B · 2 | 32,363 B · 3 |
 
 These are reproducible transport measurements on Windows, Node 26.3.0. On this
-128-skill task, cards reduced the first request by 46% relative to the default
-index. The extra browse brought the saving over the completed task down to 9%.
+128-skill task, cards reduced the first request by 48% relative to the default
+index. The extra browse brought the saving over the completed task down to 11%.
 The script follows a successful path on its first try. It measures the cost of
 that path and leaves discovery accuracy and billing to separate evaluations.
+
+## Multilingual discovery with and without init
+
+On 2026-12-12, `openai/gpt-6-luna` at low effort chose skills for eight independent
+requests in Italian (two), Spanish, French, German, Japanese, Portuguese and
+Dutch. The catalog held 12 synthetic English descriptions with opaque names
+and 96 unrelated entries. One task required two skills and one required none.
+Each decision counted as correct only if the set of requested loads matched
+the expected set exactly.
+
+| Final run | Exact sets | Stable catalog characters | Input tokens | Output tokens | Requests |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Compact index, no init | 7/8 | 7,986 | 38,879 | 281 | 17 |
+| Topic cards | 8/8 | 1,266 | 22,121 | 562 | 24 |
+
+With the index, both relevant descriptions were visible but the model selected
+only one for the two-skill task. Cards used 43% fewer input tokens across this
+run, including cache traffic, and took seven more requests. Repeats varied.
+An earlier index run also scored 8/8. This sample cannot establish an accuracy
+advantage or predict the cost of completing the underlying tasks.
+
+The trial used Pi's model runtime, the optimized prompt, the actual
+`skill_search` schema and local search. Loads returned acknowledgments.
+The model generated the 12 candidate cards in one validated init batch.
+The 96 unrelated cards had preassigned topics. Setup is excluded from the
+table. For the same 12 descriptions, shortening the setup instructions cut
+init input from 1,673 to 1,078 tokens. Both batches passed validation.
+
+Compared with the earlier card prompt, the stable directory shrank from
+1,511 to 1,266 characters. The earlier run achieved 8/8 in 23 requests
+and 21,415 input tokens. A smaller directory alone did not reduce total
+traffic in this comparison.
+
+## Retrieval on public skill descriptions
+
+This is a local retrieval diagnostic using [SkillRet](https://arxiv.org/abs/2605.05726).
+It differs from the official evaluation. The input is limited to skill names
+and descriptions, with no skill bodies, generated profiles, user history or
+model calls. It measures ranking against the dataset labels. It cannot tell
+whether a model would load the skill or complete the task.
+
+The [pinned test data](https://huggingface.co/datasets/ThakiCloud/SKILLRET/tree/6583d7d2ed07644d0fb8938ed8178f3a7dc42a12/data)
+contains 6,006 skills and 4,392 synthetic queries. Pi looks up a skill by name.
+Removing empty entries and **all** owners of duplicate names left 5,648 skills.
+We kept 3,972 queries for which every labeled target remained available. Every
+23rd eligible query starting at index zero was used for exploration (173).
+The table reports only the other 3,799, in original order.
+
+| What the ranker returned | 3.2.4 | Current |
+|---|---:|---:|
+| An expected skill first | 881 (23.2%) | 2,430 (64.0%) |
+| At least one expected skill in five | 1,625 (42.8%) | 3,027 (79.7%) |
+| Every expected skill in five | 839 (22.1%) | 2,012 (53.0%) |
+| Every expected skill in ten | 1,442 (38.0%) | 2,289 (60.3%) |
+
+The largest gain came from preserving the magnitude of BM25F matches in
+task descriptions. Ranking by lexical score alone already put a target first
+in 2,419 cases in the current implementation. Giving an incidental word like
+“report” the weight of an explicit skill name often displaced stronger matches.
+On the exploratory set, adding action, object and domain fields as one extra
+query hint reduced lexical top-one hits from 102 to 97. We left that out.
+
+Multi-skill requests remain difficult. Of 1,879 tasks requiring two or three
+skills, 657 had every target in five places and 827 in ten. A short list can
+help find the first skill while missing another essential one.
+
+We also checked the cost of automatic suggestions after inspecting the
+ranking results. This part is exploratory. With the default settings and no
+cards, the suggested descriptions included all expected skills on 1,788
+tasks (47.1%), up from 614 (16.2%). The average rendered suggestion grew
+from 1,427 to 1,583 characters. Expanding near ties on long, well-covered
+queries would have raised that to 3,609 characters for 2,178 complete hits.
+We kept the smaller default. These counts measure the planned metadata,
+before any whole-request size guard. Prepared topic cards skip this step.
+
+To reproduce, run `node --import tsx scripts/skillret-bench.ts --public`.
+This opt-in script streams the public test files, checks both SHA-256 digests
+and keeps no dataset on disk. To compare against 3.2.4, run the same script
+in a checkout of `4b475e2`. The ranking code never sees the expected IDs.
+
+## Cost of unchanged history
+
+`npm run bench:perf` replays the same 400-skill request with zero or 256
+unchanged tool results of 24,000 characters each. Median time over 30 warm
+runs on Windows x64, Node 26.3.0, using the same script for both revisions.
+
+| History | 3.2.4 | Counting changes only |
+|---|---:|---:|
+| Empty | 0.62 ms | 0.53 ms |
+| 6,144,000 characters of tool output | 18.00 ms | 0.63 ms |
+
+Both reported 111,775 characters saved, checked against the serialized request.
+This measures the local catalog transformation only. Provider response time,
+history deduplication and cache hit rates are outside the measurement.
 
 ## Live model skill selection
 
@@ -110,10 +204,8 @@ requests** and in the first two on **6/6**. It returned **no candidates on
 requests, two correctly returned nothing. A request to debug a Go HTTP handler
 incorrectly suggested internal communications and Word documents. [Public catalog snapshot](https://github.com/anthropics/skills/tree/c82f95bc9d46711013adb11f692bcd915f559ce0/skills)
 
-The Go result matched ordinary terms such as `status` and `requests`. Its
-confidence was 0.216, above two correct English first results (0.182 and
-0.187). Raising a single cutoff to reject that query would lose both correct
-matches. A first-place result by itself says little about the evidence for it.
+The Go result matched ordinary terms such as `status` and `requests`.
+A first-place result by itself says little about the evidence for it.
 
 This tests the default lexical ranker and prefetch, with no generated cards,
 model translation or learned profile. Reproduce from a source checkout with

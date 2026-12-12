@@ -115,6 +115,20 @@ test("registry rejects a symlink whose real target escapes the base", (t) => {
 	assert.throws(() => registry.loadExact("linked"), /escapes its registered base/);
 });
 
+test("an invalid UTF-8 skill or resource cannot silently replace instruction bytes", (t) => {
+	const root = mkdtempSync(join(tmpdir(), "pi-skill-utf8-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const file = join(root, "SKILL.md");
+	const invalid = Buffer.from([0x61, 0xc3, 0x28]);
+	writeFileSync(file, invalid);
+	writeFileSync(join(root, "guide.md"), invalid);
+	const registry = createSkillRegistry([{ name: "utf8", description: "Text fixture.", filePath: file, baseDir: root }]);
+	assert.throws(() => registry.loadExact("utf8"), /UTF-8/);
+	writeFileSync(file, "\uFEFFvalid replacement \uFFFD and 雪", "utf8");
+	assert.equal(registry.loadExact("utf8").content, "\uFEFFvalid replacement \uFFFD and 雪");
+	assert.throws(() => registry.loadResource("utf8", "guide.md"), /UTF-8/);
+});
+
 test("registry enforces a byte cap before reading", (t) => {
 	const root = mkdtempSync(join(tmpdir(), "pi-skill-size-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));

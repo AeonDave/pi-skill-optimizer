@@ -138,6 +138,7 @@ const CATALOG_RE = /<available_skills\b[^>]*>([\s\S]*?)<\/available_skills>/gi;
 const XML_SKILL_RE = /<skill\b[^>]*>([\s\S]*?)<\/skill>/gi;
 const INDEX_RE = /<skill_index\b[^>]*>([\s\S]*?)<\/skill_index>/gi;
 const STABLE_CATALOG_CACHE_MAX = 8;
+const SUFFICIENT_LEXICAL_COVERAGE = 0.6;
 const FIELD_NAMES = ["name", "intent", "description", "queries"] as const;
 type FieldName = typeof FIELD_NAMES[number];
 
@@ -209,29 +210,38 @@ function unique<T>(values: Iterable<T>): T[] {
 	return [...new Set(values)];
 }
 
-export function tokenize(text: string): string[] {
+/** Preserve every identifier component for exact matching, including C in c-testing and 2 in build-2. */
+function normalizedTokens(text: string): string[] {
 	const normalized = decodeXml(text)
-		.replace(/github/gi, " github ")
+		// Treat GitHub as a single camel-case component, without manufacturing word boundaries.
+		.replace(/([Gg])(?:itHub|ITHUB)/g, "$1ithub")
 		.replace(/([\p{Ll}\d])([\p{Lu}])/gu, "$1 $2")
 		.normalize("NFKD")
 		.replace(/[\u0300-\u036f]/g, "")
 		.toLocaleLowerCase("en-US")
 		.replace(/[_/\\.-]+/g, " ");
-	const matches = normalized.match(/[\p{L}\p{N}][\p{L}\p{N}+#]*/gu) ?? [];
-	return matches.filter((token) =>
-		token.length >= 2
-		&& !/^\d+$/.test(token)
-		&& !STOPWORDS.has(token)
-	);
+	return normalized.match(/[\p{L}\p{N}][\p{L}\p{N}+#]*/gu) ?? [];
+}
+
+function isLexicalToken(token: string): boolean {
+	return token.length >= 2 && !/^\d+$/.test(token) && !STOPWORDS.has(token);
+}
+
+export function tokenize(text: string): string[] {
+	return normalizedTokens(text).filter(isLexicalToken);
 }
 
 /** Treat plain `an` as weak evidence in prose without removing it from names or indexed text. */
-export function tokenizeSearchQuery(query: string): string[] {
-	const tokens = tokenize(query);
-	if (!tokens.includes("an") || tokens.every((token) => token === "an")) return tokens;
+function queryTokens(query: string): string[] {
+	const tokens = normalizedTokens(query);
+	if (!tokens.includes("an") || !tokens.some((token) => token !== "an" && isLexicalToken(token))) return tokens;
 	// Work before case/accent folding to preserve AN, ăn and segments of identifiers.
 	const withoutArticle = query.replace(/(?<![\p{L}\p{M}\p{N}+#_./\\'’-])[Aa]n(?![\p{L}\p{M}\p{N}+#_./\\'’-])/gu, " ");
-	return withoutArticle === query ? tokens : tokenize(withoutArticle);
+	return withoutArticle === query ? tokens : normalizedTokens(withoutArticle);
+}
+
+export function tokenizeSearchQuery(query: string): string[] {
+	return queryTokens(query).filter(isLexicalToken);
 }
 
 export function parseSkills(text: string): Skill[] {
@@ -283,7 +293,7 @@ function truncateAtWord(text: string, maxChars: number): string {
 export function compactDescription(description: string, maxChars: number): string {
 	const clean = decodeXml(description).replace(/\s+/g, " ").trim();
 	if (!clean || maxChars <= 0) return "";
-	const sentences = clean.match(/[^.!?]+[.!?]+|[^.!?]+$/g)?.map((part) => part.trim()) ?? [clean];
+	const sentences = clean.split(/(?<=[.!?])\s+/u);
 	const lead = sentences[0] ?? clean;
 	const routing = sentences.slice(1).find((sentence) => /\b(?:apply|load|trigger|use)\s+when\b/i.test(sentence));
 	if (!routing) return truncateAtWord(lead, maxChars);
@@ -557,27 +567,20 @@ export function renderStableSkillCatalog(text: string, options: StableCatalogOpt
 }
 
 interface TermDocument {
-	fields: Record<FieldName, Map<string, number>>;
-	fieldLengths: Record<FieldName, number>;
-	allTerms: Set<string>;
-	nameTerms: Set<string>;
-	intentTerms: Set<string>;
+	hasLexicalName: boolean;
 	namePhraseTokens: string[];
 	namePhrase: string;
 	profileQueryPhrases: string[];
 	name: string;
 	nameSuffix: string | undefined;
 	aliasLabels: string[];
-	aliasLabelSet: Set<string>;
-	fuzzyLabels: string[] | undefined;
 	fuzzyLabelTrigrams: Set<string>[] | undefined;
 	marginalChars?: number;
 }
 
 interface CatalogAnalysis {
 	documents: TermDocument[];
-	df: Map<string, number>;
-	averageLengths: Record<FieldName, number>;
+	postings: Map<string, { index: number; score: number }[]>;
 	aliases: QueryAliasMap;
 	fingerprint: string;
 }
@@ -613,81 +616,71 @@ function analyzeCatalog(skills: readonly Skill[], profile: SkillOptimizerProfile
 		return cached;
 	}
 
+	const fields: Record<FieldName, string[]>[] = [];
 	const documents = skills.map((skill): TermDocument => {
-		const namePhraseTokens = tokenize(skill.name);
+		const namePhraseTokens = normalizedTokens(skill.name);
 		const profileQueries = ownRecordValue(profile.queries, skill.name) ?? [];
-		const fields: Record<FieldName, Map<string, number>> = {
-			name: termFrequency(namePhraseTokens),
-			intent: termFrequency(tokenize(routingIntent(skill.description))),
-			description: termFrequency(tokenize(skill.description)),
-			queries: termFrequency(profileQueries.flatMap(tokenize)),
-		};
-		const fieldLengths = Object.fromEntries(FIELD_NAMES.map((field) => [
-			field,
-			[...fields[field].values()].reduce((sum, frequency) => sum + frequency, 0),
-		])) as Record<FieldName, number>;
-		const allTerms = new Set(FIELD_NAMES.flatMap((field) => [...fields[field].keys()]));
+		const name = namePhraseTokens.filter(isLexicalToken);
+		fields.push({
+			name,
+			intent: tokenize(routingIntent(skill.description)),
+			description: tokenize(skill.description),
+			queries: profileQueries.flatMap(tokenize),
+		});
 		return {
-			fields,
-			fieldLengths,
-			allTerms,
-			nameTerms: new Set(fields.name.keys()),
-			intentTerms: new Set(fields.intent.keys()),
+			hasLexicalName: name.length > 0,
 			namePhraseTokens,
 			namePhrase: namePhraseTokens.join(" "),
-			profileQueryPhrases: profileQueries.map((phrase) => tokenizeSearchQuery(phrase).join(" ")),
+			profileQueryPhrases: profileQueries.map(queryTokens).filter((tokens) => tokens.some(isLexicalToken)).map((tokens) => tokens.join(" ")),
 			name: skill.name,
 			nameSuffix: undefined,
 			aliasLabels: [],
-			aliasLabelSet: new Set(),
-			fuzzyLabels: undefined,
 			fuzzyLabelTrigrams: undefined,
 		};
 	});
-	const df = new Map<string, number>();
-	for (const document of documents) {
-		for (const term of document.allTerms) df.set(term, (df.get(term) ?? 0) + 1);
-	}
-	const aliases = buildCatalogAliases((term) => df.has(term));
-	for (const document of documents) {
-		for (const [source, targets] of aliases) {
-			if (targets.some((target) => document.allTerms.has(target))) document.aliasLabels.push(source);
+	const postings = buildPostings(fields);
+	const aliases = buildCatalogAliases((term) => postings.has(term));
+	for (const [source, targets] of aliases) {
+		const matched = new Set<number>();
+		for (const target of targets) {
+			for (const { index } of postings.get(target) ?? []) matched.add(index);
 		}
-		document.aliasLabelSet = new Set(document.aliasLabels);
+		for (const index of matched) documents[index].aliasLabels.push(source);
 	}
-	const averageLengths = Object.fromEntries(FIELD_NAMES.map((field) => {
-		const total = documents.reduce((sum, document) =>
-			sum + document.fieldLengths[field], 0);
-		return [field, Math.max(1, total / Math.max(1, documents.length))];
-	})) as Record<FieldName, number>;
-	const analysis: CatalogAnalysis = { documents, df, averageLengths, aliases, fingerprint };
+	const analysis: CatalogAnalysis = { documents, postings, aliases, fingerprint };
 	analysisCache.set(cacheKey, analysis);
 	while (analysisCache.size > ANALYSIS_CACHE_MAX) analysisCache.delete(analysisCache.keys().next().value as string);
 	return analysis;
 }
 
-function bm25fScore(
-	analysis: CatalogAnalysis,
-	index: number,
-	terms: readonly string[],
-	idfByTerm: ReadonlyMap<string, number>,
-): number {
-	const document = analysis.documents[index];
-	let score = 0;
-	for (const term of terms) {
-		const idf = idfByTerm.get(term) ?? 0;
-		if (idf === 0) continue;
-		let weightedFrequency = 0;
+/** BM25F weights depend only on the catalog. Keep one posting per term and skill
+ * in the existing bounded analysis cache, and discard the per-field token lists. */
+function buildPostings(documents: readonly Record<FieldName, string[]>[]): CatalogAnalysis["postings"] {
+	const averages = Object.fromEntries(FIELD_NAMES.map((field) => [
+		field, Math.max(1, documents.reduce((sum, doc) => sum + doc[field].length, 0) / documents.length),
+	])) as Record<FieldName, number>;
+	const postings: CatalogAnalysis["postings"] = new Map();
+	for (const [index, document] of documents.entries()) {
+		const weights = new Map<string, number>();
 		for (const field of FIELD_NAMES) {
-			const values = document.fields[field];
-			const frequency = values.get(term) ?? 0;
-			if (frequency === 0) continue;
-			const normalization = 1 - FIELD_B[field] + FIELD_B[field] * (document.fieldLengths[field] / analysis.averageLengths[field]);
-			weightedFrequency += FIELD_WEIGHTS[field] * frequency / Math.max(0.2, normalization);
+			const tokens = document[field];
+			const normalization = Math.max(0.2, 1 - FIELD_B[field] + FIELD_B[field] * (tokens.length / averages[field]));
+			for (const [term, frequency] of termFrequency(tokens)) {
+				weights.set(term, (weights.get(term) ?? 0) + FIELD_WEIGHTS[field] * frequency / normalization);
+			}
 		}
-		score += idf * (weightedFrequency * 2.2) / (weightedFrequency + 1.2);
+		for (const [term, weight] of weights) {
+			const list = postings.get(term);
+			const hit = { index, score: weight };
+			if (list) list.push(hit);
+			else postings.set(term, [hit]);
+		}
 	}
-	return score;
+	for (const list of postings.values()) {
+		const idf = Math.log(1 + (documents.length - list.length + 0.5) / (list.length + 0.5));
+		for (const hit of list) hit.score = idf * (hit.score * 2.2) / (hit.score + 1.2);
+	}
+	return postings;
 }
 
 function containsTokenPhrase(text: string, phrase: string): boolean {
@@ -697,15 +690,13 @@ function containsTokenPhrase(text: string, phrase: string): boolean {
 function exactScore(
 	document: TermDocument,
 	queryPhrase: string,
-	rawTermSet: ReadonlySet<string>,
+	queryTerms: ReadonlySet<string>,
 ): number {
-	let score = 0;
-	if (containsTokenPhrase(queryPhrase, document.namePhrase)) score = 12;
-	else if (document.nameTerms.size > 0 && [...document.nameTerms].every((term) => rawTermSet.has(term))) score = 8;
-	for (const examplePhrase of document.profileQueryPhrases) {
-		if (containsTokenPhrase(queryPhrase, examplePhrase)) score = Math.max(score, 7);
+	if (document.hasLexicalName) {
+		if (containsTokenPhrase(queryPhrase, document.namePhrase)) return 12;
+		if (document.namePhraseTokens.every((term) => queryTerms.has(term))) return 8;
 	}
-	return score;
+	return document.profileQueryPhrases.some((phrase) => containsTokenPhrase(queryPhrase, phrase)) ? 7 : 0;
 }
 
 function trigrams(text: string): Set<string> {
@@ -735,22 +726,21 @@ function fuzzyScores(
 	limit: number,
 ): number[] {
 	const scores = analysis.documents.map(() => 0);
-	if (rawTerms.length === 0 || coverage >= 0.6 || limit <= 0) return scores;
+	if (rawTerms.length === 0 || coverage >= SUFFICIENT_LEXICAL_COVERAGE || limit <= 0) return scores;
 	const queryLabels = rawTerms.filter((term) => term.length >= 5);
 	if (queryLabels.length === 0) return scores;
 	const queryTrigrams = queryLabels.map(trigrams);
 	const querySuffix = terminalLabelSegment(query);
 	for (let index = 0; index < analysis.documents.length; index += 1) {
 		const document = analysis.documents[index];
-		const labels = document.fuzzyLabels ??= unique([
-			document.namePhraseTokens.join(""),
-			...document.namePhraseTokens,
-			...document.aliasLabels,
-		]).filter((label) => label.length >= 5);
-		const labelTrigrams = document.fuzzyLabelTrigrams ??= labels.map(trigrams);
+		if (!document.fuzzyLabelTrigrams) {
+			const nameTokens = document.namePhraseTokens.filter(isLexicalToken);
+			document.fuzzyLabelTrigrams = unique([nameTokens.join(""), ...nameTokens, ...document.aliasLabels])
+				.filter((label) => label.length >= 5).map(trigrams);
+		}
 		let best = 0;
 		for (const queryLabelTrigrams of queryTrigrams) {
-			for (const labelTri of labelTrigrams) best = Math.max(best, dice(queryLabelTrigrams, labelTri));
+			for (const labelTri of document.fuzzyLabelTrigrams) best = Math.max(best, dice(queryLabelTrigrams, labelTri));
 		}
 		if (best >= 0.56) {
 			const nameSuffix = document.nameSuffix ??= terminalLabelSegment(document.name);
@@ -800,23 +790,28 @@ function skillClusters(profile: SkillOptimizerProfile): Map<string, string[]> {
 	return out;
 }
 
+/** Reorder the prefix of this query's sorted indexes, preserving the tail. */
 function diversityOrder(
-	ranked: readonly RankedSkill[],
+	remaining: number[],
+	skills: readonly Skill[],
+	scores: readonly number[],
 	profile: SkillOptimizerProfile,
 	prefixLimit: number,
-): RankedSkill[] {
-	const remaining = [...ranked];
-	const ordered: RankedSkill[] = [];
+): number[] {
+	if (!Object.keys(profile.clusters).length) return remaining;
+	const ordered: number[] = [];
 	const clusterCounts = new Map<string, number>();
 	const clusters = skillClusters(profile);
-	const limit = clamp(Math.trunc(prefixLimit), 0, ranked.length);
+	const limit = Math.min(prefixLimit, remaining.length);
 	while (remaining.length > 0 && ordered.length < limit) {
 		let bestIndex = 0;
 		let bestAdjusted = -Infinity;
-		for (let index = 0; index < remaining.length; index += 1) {
-			const repeated = (clusters.get(remaining[index].skill.name) ?? [])
+		// The first result already follows the explicit-name and score order. No cluster has repeated yet.
+		for (let index = 0; ordered.length > 0 && index < remaining.length; index += 1) {
+			const candidate = remaining[index];
+			const repeated = (clusters.get(skills[candidate].name) ?? [])
 				.reduce((sum, cluster) => sum + (clusterCounts.get(cluster) ?? 0), 0);
-			const adjusted = remaining[index].score / (1 + repeated * 0.18);
+			const adjusted = scores[candidate] / (1 + repeated * 0.18);
 			if (adjusted > bestAdjusted) {
 				bestAdjusted = adjusted;
 				bestIndex = index;
@@ -824,11 +819,11 @@ function diversityOrder(
 		}
 		const [picked] = remaining.splice(bestIndex, 1);
 		ordered.push(picked);
-		for (const cluster of clusters.get(picked.skill.name) ?? []) {
+		for (const cluster of clusters.get(skills[picked].name) ?? []) {
 			clusterCounts.set(cluster, (clusterCounts.get(cluster) ?? 0) + 1);
 		}
 	}
-	return ordered.length === ranked.length ? ordered : [...ordered, ...remaining];
+	return remaining.length ? [...ordered, ...remaining] : ordered;
 }
 
 function renderFullSkill(skill: Skill): string {
@@ -845,10 +840,10 @@ function marginalRenderChars(skill: Skill): number {
 	return Math.max(0, renderFullSkill(skill).length - denseRow(skill).length);
 }
 
-function emptyPlan(query: string, skills: readonly Skill[]): SkillPrefetchPlan {
+function emptyPlan(query: string): SkillPrefetchPlan {
 	return {
 		query,
-		fingerprint: catalogFingerprint(skills),
+		fingerprint: catalogFingerprint([]),
 		hasSignal: false,
 		confidence: 0,
 		selected: [],
@@ -859,36 +854,43 @@ function emptyPlan(query: string, skills: readonly Skill[]): SkillPrefetchPlan {
 	};
 }
 
-export function planSkillPrefetch(
+function rankMatches(
 	skills: readonly Skill[],
 	query: string,
-	options: SkillPrefetchOptions = {},
-): SkillPrefetchPlan {
+	options: SkillPrefetchOptions,
+) {
 	const profile = options.profile ?? EMPTY_PROFILE;
 	const never = options.never ?? [];
 	const isExcluded = createSkillExclusionMatcher(never);
 	const available = never.length ? skills.filter((skill) => !isExcluded(skill.name)) : skills;
-	if (available.length === 0) return emptyPlan(query, available);
+	if (available.length === 0) return undefined;
 	const analysis = analyzeCatalog(available, profile);
-	const queryTokens = tokenizeSearchQuery(query);
-	const rawTerms = unique(queryTokens);
-	const rawTermSet = new Set(rawTerms);
-	const queryPhrase = queryTokens.join(" ");
+	const tokens = queryTokens(query);
+	const queryTerms = new Set(tokens);
+	const queryPhrase = tokens.join(" ");
+	const rawTerms = [...queryTerms].filter(isLexicalToken);
+	// A direct registry lookup must win even if a shorter name has stronger usage or profile evidence.
+	const requested = query.trim();
+	const directName = available.some(({ name }) => name === requested) ? requested : requested.toLowerCase();
 	const expandedTerms = expandQueryTokens(rawTerms, analysis.aliases);
 	const termMatches = rawTerms.filter((term) =>
-		analysis.df.has(term) || (analysis.aliases.get(term)?.length ?? 0) > 0
+		analysis.postings.has(term) || (analysis.aliases.get(term)?.length ?? 0) > 0
 	).length;
 	const coverage = rawTerms.length > 0 ? termMatches / rawTerms.length : 0;
-	const count = Math.max(1, available.length);
-	const idfByTerm = new Map<string, number>();
+	const lexical = available.map(() => 0);
 	for (const term of expandedTerms) {
-		const documentFrequency = analysis.df.get(term) ?? 0;
-		if (documentFrequency > 0) {
-			idfByTerm.set(term, Math.log(1 + (count - documentFrequency + 0.5) / (documentFrequency + 0.5)));
-		}
+		for (const { index, score } of analysis.postings.get(term) ?? []) lexical[index] += score;
 	}
-	const lexical = available.map((_, index) => bm25fScore(analysis, index, expandedTerms, idfByTerm));
-	const exact = available.map((_, index) => exactScore(analysis.documents[index], queryPhrase, rawTermSet));
+	// A generic name mentioned in a longer task is weak evidence, not an explicit
+	// lookup. Keep its bonus bounded and preserve the magnitude of BM25F matches.
+	const prose = rawTerms.length > 6;
+	const nameMatches = new Set<string>();
+	const exact = available.map(({ name }, index) => {
+		const match = name === directName ? 12 : exactScore(analysis.documents[index], queryPhrase, queryTerms);
+		// Once the normal ranking selects a name, contextual support must not displace it.
+		if (match >= 8) nameMatches.add(name);
+		return prose && name !== directName ? Math.min(match, 2) : match;
+	});
 	const fuzzy = fuzzyScores(
 		analysis,
 		query,
@@ -900,22 +902,36 @@ export function planSkillPrefetch(
 	for (let index = 0; index < available.length; index += 1) {
 		if (lexical[index] > 0 || exact[index] > 0 || fuzzy[index] > 0) eligible.add(index);
 	}
-	const hasSignal = rawTerms.length > 0 && eligible.size > 0;
+	const hasSignal = eligible.size > 0;
 	const usage = available.map((skill) => usageValue(options.usagePrior, skill.name));
 	const maximumUsage = usage.reduce((maximum, value) => Math.max(maximum, value), 0);
 	const normalizedUsage = usage.map((value) => maximumUsage > 0 ? value / maximumUsage : 0);
 	const fused = available.map(() => 0);
-	addRrfSignal(fused, lexical, 1.5);
-	addRrfSignal(fused, exact, 2.2);
-	addRrfSignal(fused, fuzzy, 0.8);
-	if (hasSignal) addRrfSignal(fused, normalizedUsage, 0.35, eligible);
+	if (prose) {
+		for (const i of eligible) {
+			fused[i] = lexical[i] + exact[i] + 0.8 * fuzzy[i] + 0.35 * normalizedUsage[i];
+		}
+	} else {
+		addRrfSignal(fused, lexical, 1.5);
+		addRrfSignal(fused, exact, 2.2);
+		addRrfSignal(fused, fuzzy, 0.8);
+		if (hasSignal) addRrfSignal(fused, normalizedUsage, 0.35, eligible);
+	}
 
 	for (const index of eligible) {
 		const negative = new Set((ownRecordValue(profile.negativeHints, available[index].name) ?? []).flatMap(tokenize));
 		if (rawTerms.some((term) => negative.has(term))) fused[index] *= 0.55;
+		if (!prose) fused[index] *= 100;
 	}
 
-	let ranked = Array.from(eligible, (index): RankedSkill => {
+	const sorted = [...eligible].sort((a, b) => Number(available[b].name === directName) - Number(available[a].name === directName)
+		|| fused[b] - fused[a] || exact[b] - exact[a] || available[a].name.localeCompare(available[b].name));
+	const minTopK = clamp(Math.trunc(options.minTopK ?? 3), 0, available.length);
+	const maxTopK = clamp(Math.trunc(options.maxTopK ?? 16), minTopK, available.length);
+	const order = diversityOrder(sorted, available, fused, profile, maxTopK);
+
+	// Browsing needs only this order. Defer reasons and XML render costs to the prefetch path.
+	const describe = (index: number): RankedSkill => {
 		const skill = available[index];
 		const reasons: RankReason[] = [];
 		if (exact[index] > 0) reasons.push("exact");
@@ -925,7 +941,7 @@ export function planSkillPrefetch(
 		if (normalizedUsage[index] > 0) reasons.push("usage");
 		return {
 			skill,
-			score: fused[index] * 100,
+			score: fused[index],
 			lexicalScore: lexical[index],
 			exactScore: exact[index],
 			fuzzyScore: fuzzy[index],
@@ -933,23 +949,41 @@ export function planSkillPrefetch(
 			reasons,
 			marginalChars: analysis.documents[index].marginalChars ??= marginalRenderChars(skill),
 		};
-	}).sort((left, right) => right.score - left.score || right.exactScore - left.exactScore || left.skill.name.localeCompare(right.skill.name));
-	const minTopK = clamp(Math.trunc(options.minTopK ?? 3), 0, available.length);
-	const maxTopK = clamp(Math.trunc(options.maxTopK ?? 16), minTopK, available.length);
+	};
+	return { order, available, describe, fingerprint: analysis.fingerprint, profile, minTopK, maxTopK, hasSignal, coverage, prose, nameMatches, rawTerms };
+}
+
+/** Direct matches only. A contextual support skill is not evidence for a catalog rescue. */
+export function rankSkillNames(skills: readonly Skill[], query: string, options: SkillPrefetchOptions = {}): string[] {
+	const matches = rankMatches(skills, query, options);
+	return matches ? matches.order.map((index) => matches.available[index].name) : [];
+}
+
+export function planSkillPrefetch(
+	skills: readonly Skill[],
+	query: string,
+	options: SkillPrefetchOptions = {},
+): SkillPrefetchPlan {
+	const matches = rankMatches(skills, query, options);
+	if (!matches) return emptyPlan(query);
+	const { available, profile, minTopK, maxTopK, hasSignal, coverage, prose, nameMatches, rawTerms } = matches;
+	const ranked = matches.order.map(matches.describe);
 	const targetTopK = clamp(Math.trunc(options.targetTopK ?? 8), minTopK, maxTopK);
-	ranked = diversityOrder(ranked, profile, maxTopK);
 
 	const top = ranked[0]?.score ?? 0;
 	const second = ranked[1]?.score ?? 0;
 	const gap = top > 0 ? clamp((top - second) / top, 0, 1) : 0;
 	const exactConfidence = (ranked[0]?.exactScore ?? 0) >= 7 ? 1 : (ranked[0]?.exactScore ?? 0) > 0 ? 0.5 : 0;
 	const confidence = hasSignal ? clamp(0.15 + 0.35 * coverage + 0.35 * exactConfidence + 0.15 * gap, 0, 1) : 0;
-	let desired = confidence >= 0.8
+	// Broad tasks often produce many similar low-value hits. Limit automatic
+	// metadata when enough terms match. Explicit search still pages every hit.
+	const compact = confidence >= 0.8 || (prose && coverage >= SUFFICIENT_LEXICAL_COVERAGE);
+	let desired = compact
 		? minTopK
 		: confidence <= 0.35
 			? maxTopK
 			: targetTopK;
-	if (confidence < 0.8 && desired > 0 && ranked.length > desired) {
+	if (!compact && desired > 0 && ranked.length > desired) {
 		const boundary = ranked[desired - 1]?.score ?? 0;
 		while (desired < maxTopK && (ranked[desired]?.score ?? 0) >= boundary * 0.9) desired += 1;
 	}
@@ -983,7 +1017,7 @@ export function planSkillPrefetch(
 	};
 	const exactDirectNames = new Set(ranked
 		.slice(0, desired)
-		.filter((entry) => entry.exactScore >= 8 && !selectedNames.has(entry.skill.name))
+		.filter(({ skill }) => nameMatches.has(skill.name) && !selectedNames.has(skill.name))
 		.map((entry) => entry.skill.name));
 	const reservedDirectLimit = Math.max(desired - 1, exactDirectNames.size);
 	const hasReachableContextualCandidate = desired >= 2
@@ -1063,7 +1097,7 @@ export function planSkillPrefetch(
 		: ranked;
 	return {
 		query,
-		fingerprint: analysis.fingerprint,
+		fingerprint: matches.fingerprint,
 		hasSignal,
 		confidence,
 		selected,
