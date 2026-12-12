@@ -114,18 +114,22 @@ test("real Pi loader exposes live init without a footer, cancels a pending strea
 		assert.ok(widgets.some((lines) => lines?.some((line) => line.includes("batch 1/1"))));
 		assert.match(widgets.at(-1)!.join("\n"), /0\/1 saved/);
 		await delay(1_050);
-		assert.match(widgets.at(-1)!.join("\n"), /thinking \(26 chars\)/);
+		assert.match(widgets.at(-1)!.join("\n"), /thinking/);
 		assert.equal(existsSync(getProfilePaths(root).global), false, "pending output cannot be checkpointed");
 		await command.handler("cancel", runner.createCommandContext());
 		await pending;
 		assert.equal(signals[0]!.aborted, true);
-		assert.match(widgets.at(-1)!.join("\n"), /init cancelled.*0\/1 saved/);
+		assert.equal(widgets.at(-1), undefined);
+		assert.equal(notices.length, 1);
+		assert.match(notices[0]!, /init cancelled/);
 		assert.equal(existsSync(getProfilePaths(root).global), false, "cancelled output cannot be saved");
 		release();
 		await nextTick();
 		await command.handler("init", runner.createCommandContext());
 		assert.equal(streamCalls, 2);
-		assert.match(widgets.at(-1)!.join("\n"), /init done: 100% \(1\/1 saved/);
+		assert.equal(widgets.at(-1)?.length, 1);
+		assert.match(widgets.at(-1)![0]!, /1 skill ready/);
+		assert.equal(notices.length, 1, "success adds no message to the transcript");
 		assert.equal(readStoredProfile(getProfilePaths(root).global).profile.catalog?.cards["repo-guidance"]?.summary,
 			"Reviews actual repository source.", "only the authoritative result can create the final card");
 		assert.doesNotMatch(JSON.stringify({ widgets, notices }), /private streamed reasoning|private incomplete JSON/);

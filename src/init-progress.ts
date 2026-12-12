@@ -1,19 +1,13 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { InitActivity } from "./init-worker.ts";
 
-export interface InitProgressOptions {
-	total: number;
-	alreadyCurrent: number;
-	catalogTotal: number;
-	model: string;
-}
+type WidgetUI = Pick<ExtensionContext["ui"], "setWidget">;
 
 export interface InitProgress {
-	startAttempt(label: string, attempt: number, skillCount: number): void;
-	activity(kind: "connected" | "thinking" | "text", chars?: number): void;
+	startAttempt(label: string, attempt: number): void;
+	activity(kind: InitActivity): void;
 	/** Cumulative skills committed during this init, excluding already-current cards. */
 	saved(count: number): void;
-	report(message: string): void;
-	finish(status: "done" | "incomplete" | "failed" | "cancelled"): void;
 	dispose(): void;
 }
 
@@ -37,105 +31,85 @@ function label(value: string, maximum: number): string {
 	return `${safe.slice(0, end)}...`;
 }
 
-/** Live operation UI only. Provider activity records counters, never response text. */
-export function createInitProgress(
-	ui: Pick<ExtensionContext["ui"], "setWidget">,
-	options: InitProgressOptions,
-): InitProgress {
-	const total = count(options.total);
-	const catalogTotal = count(options.catalogTotal);
-	const alreadyCurrent = count(options.alreadyCurrent, catalogTotal);
-	const model = label(options.model, 100);
-	const startedAt = Date.now();
-	let saved = 0;
-	let attempt: { label: string; number: number; skills: number } | undefined;
-	let phase: "preparing" | "awaiting provider" | "stream started" | "thinking" | "generating" = "preparing";
-	let lastProviderEvent: number | undefined;
-	let thinkingChars = 0;
-	let textChars = 0;
-	let message: string | undefined;
-	let finished: Parameters<InitProgress["finish"]>[0] | undefined;
-	let disposed = false;
-	let lastRendered: readonly string[] | undefined;
-	let timer: ReturnType<typeof setInterval> | undefined;
-	const active = (): boolean => !disposed && finished === undefined;
-	const secondsSince = (timestamp: number): number => Math.max(0, Math.floor((Date.now() - timestamp) / 1_000));
-	const stopTimer = (): void => {
-		if (timer !== undefined) clearInterval(timer);
+function elapsed(start: number): string {
+	const seconds = Math.max(0, Math.floor((Date.now() - start) / 1_000));
+	return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
+}
+
+function display(ui: WidgetUI, lines?: string[]): void {
+	try {
+		ui.setWidget(WIDGET_KEY, lines, { placement: "aboveEditor" });
+	} catch {
+		// A missing or torn-down UI must never interrupt a checkpoint.
+	}
+}
+
+/** Pi's TUI notifications stay in the transcript. A successful init needs only a brief receipt. */
+export function showInitSuccess(ui: WidgetUI, skills: number, startedAt: number): () => void {
+	const duration = elapsed(startedAt);
+	display(ui, [`skill-optimizer · ${skills} ${skills === 1 ? "skill" : "skills"} ready${duration === "0s" ? "" : ` · ${duration}`}`]);
+	const dismiss = (): void => {
+		if (timer === undefined) return;
+		clearTimeout(timer);
 		timer = undefined;
+		display(ui);
 	};
+	let timer: ReturnType<typeof setTimeout> | undefined = setTimeout(dismiss, 3_000);
+	timer.unref?.();
+	return dismiss;
+}
+
+/** Only saved checkpoints advance progress. Stream events update the next heartbeat. */
+export function createInitProgress(
+	ui: WidgetUI,
+	options: { total: number; catalogTotal: number; model: string; startedAt: number },
+): InitProgress {
+	const catalogTotal = count(options.catalogTotal);
+	const total = count(options.total, catalogTotal);
+	const model = label(options.model, 24);
+	let saved = 0;
+	let batch = "";
+	let phase = "preparing";
+	let lastActivity = options.startedAt;
+	let disposed = false;
 	const render = (): void => {
 		if (disposed) return;
-		const percent = total > 0 ? Math.floor(saved * 100 / total) : finished === "done" ? 100 : 0;
-		const current = Math.min(catalogTotal, alreadyCurrent + saved);
-		const providerAge = lastProviderEvent === undefined ? "provider events: none" : `last provider event ${secondsSince(lastProviderEvent)}s ago`;
-		const phaseLabel = phase === "thinking" ? `thinking (${thinkingChars} chars)`
-			: phase === "generating" ? `generating (${textChars} chars)` : phase;
-		const lines = [
-			`skill-optimizer init${finished ? ` ${finished}` : ""}: ${percent}% (${saved}/${total} saved; ${current}/${catalogTotal} current)`,
-			`${attempt ? `batch ${attempt.label} | attempt ${attempt.number} | ${attempt.skills} skills | ` : ""}model ${model}`,
-			`${finished ?? phaseLabel} | ${secondsSince(startedAt)}s elapsed | ${providerAge}`,
-			...(message ? [message] : []),
-			...(finished ? [] : ["/skill-optimizer cancel"]),
-		];
-		if (lastRendered?.length === lines.length && lastRendered.every((line, index) => line === lines[index])) return;
-		try {
-			ui.setWidget(WIDGET_KEY, lines, { placement: "aboveEditor" });
-			lastRendered = lines;
-		} catch {
-			// Cosmetic UI failure must not interrupt profile generation or checkpointing.
-		}
+		const percent = total ? Math.floor(saved * 100 / total) : 0;
+		const coverage = total < catalogTotal ? ` · ${catalogTotal - total + saved}/${catalogTotal} current` : "";
+		const quiet = Date.now() - lastActivity >= 15_000 ? ` · quiet ${elapsed(lastActivity)}` : "";
+		display(ui, [
+			`skill-optimizer · ${percent}% · ${saved}/${total} saved${coverage} · ${elapsed(options.startedAt)}`,
+			`${batch}${model} · ${phase}${quiet} · /skill-optimizer cancel`,
+		]);
 	};
 	render();
-	timer = setInterval(render, 1_000);
+	const timer = setInterval(render, 1_000);
 	timer.unref?.();
 	return {
-		startAttempt(batchLabel, attemptNumber, skillCount) {
-			if (!active()) return;
-			attempt = { label: label(batchLabel, 64), number: count(attemptNumber), skills: count(skillCount) };
-			phase = "awaiting provider";
-			lastProviderEvent = undefined;
-			thinkingChars = 0;
-			textChars = 0;
-			message = undefined;
+		startAttempt(batchLabel, attempt) {
+			if (disposed) return;
+			batch = `batch ${label(batchLabel, 16)} · ${attempt > 1 ? `try ${count(attempt)} · ` : ""}`;
+			phase = "waiting";
+			lastActivity = Date.now();
 			render();
 		},
-		activity(kind, chars = 0) {
-			if (!active()) return;
-			lastProviderEvent = Date.now();
-			if (kind === "thinking") {
-				phase = "thinking";
-				thinkingChars = Math.min(MAX_COUNTER, thinkingChars + count(chars));
-			} else if (kind === "text") {
-				phase = "generating";
-				textChars = Math.min(MAX_COUNTER, textChars + count(chars));
-			} else if (phase === "awaiting provider" || phase === "preparing") phase = "stream started";
+		activity(kind) {
+			if (disposed) return;
+			lastActivity = Date.now();
+			if (kind === "thinking") phase = "thinking";
+			if (kind === "text") phase = "generating";
 		},
 		saved(committed) {
-			if (!active()) return;
+			if (disposed) return;
 			saved = Math.max(saved, count(committed, total));
-			render();
-		},
-		report(nextMessage) {
-			if (!active()) return;
-			message = label(nextMessage, 240) || undefined;
-			render();
-		},
-		finish(status) {
-			if (!active()) return;
-			finished = status;
-			stopTimer();
+			phase = "saved";
 			render();
 		},
 		dispose() {
 			if (disposed) return;
 			disposed = true;
-			stopTimer();
-			try {
-				ui.setWidget(WIDGET_KEY, undefined, { placement: "aboveEditor" });
-			} catch {
-				// The session UI may already have been torn down.
-			}
+			clearInterval(timer);
+			display(ui);
 		},
 	};
 }

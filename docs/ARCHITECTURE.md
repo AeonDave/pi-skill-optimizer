@@ -93,12 +93,14 @@ atomic; they do not claim a filesystem transaction across multiple files.
 
 The model request streams through Pi's configured model registry. An independent
 widget above the editor shows committed progress and catalog coverage, current
-batch/attempt, elapsed time, and activity counters. Streamed text and thinking are
-never displayed; activity does not advance the saved percentage. A one-second
+batch, retries, elapsed time and stream phase. The worker forwards only event
+kinds. Activity does not advance the saved percentage. A one-second
 heartbeat keeps a silent request visible without redrawing on every chunk.
 `/skill-optimizer cancel` retains completed checkpoints. Operation cancellation,
-session replacement and shutdown guard against late writes or stale UI updates;
-session teardown also clears the widget and its timer. See the
+session replacement and shutdown guard against late writes or stale UI updates.
+Every exit clears the progress widget and heartbeat. A successful TUI command
+shows a separate three-second confirmation in the same slot. Starting another
+init or leaving the session cancels the pending dismissal. See the
 [initialization reference](CONFIGURATION.md#routing-profile-initialization).
 
 ## Request-specific prefetch

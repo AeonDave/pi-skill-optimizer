@@ -1,4 +1,4 @@
-import type { BeforeAgentStartEvent, ContextWithSystemEvent, ExtensionAPI, ExtensionContext, Skill as PiSkill } from "@earendil-works/pi-coding-agent";
+import type { BeforeAgentStartEvent, ContextWithSystemEvent, ExtensionAPI, ExtensionCommandContext, ExtensionContext, Skill as PiSkill } from "@earendil-works/pi-coding-agent";
 import { getCurrentSystemMessage, type UserMessage } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { CATALOG_TAGS, createSkillCatalogBrowser } from "./catalog.ts";
@@ -38,7 +38,7 @@ import {
 } from "./init-readiness.ts";
 import { buildInitProfileWrites, needsProfileScopeRepair } from "./init-profile.ts";
 import { INIT_PROFILE_PROMPT, INIT_PROFILE_VERSION } from "./init-prompt.ts";
-import { createInitProgress, type InitProgress } from "./init-progress.ts";
+import { createInitProgress, showInitSuccess, type InitProgress } from "./init-progress.ts";
 import { runInitBatch } from "./init-worker.ts";
 import { awaitModelCall } from "./model-call.ts";
 import { reduceToolOutput, type OutputExtraction } from "./output-pipeline.ts";
@@ -416,15 +416,16 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 	const pendingUsage = new Map<string, SkillUsageStats>();
 	const statsBase = new Map<string, SavedStats>();
 	let lastFlushAt = 0;
-	type InitOperation = { controller: AbortController; ctx: ExtensionContext; progress?: InitProgress };
+	type InitOperation = { controller: AbortController; startedAt: number; progress?: InitProgress };
 	let activeInit: InitOperation | undefined;
-	let initProgress: InitProgress | undefined;
+	let dismissInitResult: (() => void) | undefined;
 	const clearInitWork = (): void => {
 		const operation = activeInit;
 		activeInit = undefined;
 		operation?.controller.abort();
-		initProgress?.dispose();
-		initProgress = undefined;
+		operation?.progress?.dispose();
+		dismissInitResult?.();
+		dismissInitResult = undefined;
 	};
 
 	const setSessionStatus = (ctx: ExtensionContext, text: string | undefined): void => {
@@ -440,9 +441,9 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		type: "info" | "warning" | "error" = "info",
 		notify = true,
 	): void => {
-		if (notify) ctx.ui.notify(message, type);
-		setSessionStatus(ctx, message);
-		if (activeInit?.ctx === ctx) activeInit.progress?.report(message);
+		// In the TUI the widget owns routine progress. Notifications persist in chat.
+		if (notify && (ctx.mode !== "tui" || type !== "info")) ctx.ui.notify(message, type);
+		if (ctx.mode !== "tui") setSessionStatus(ctx, message);
 		// Headless runs have no UI; this env hook keeps init failures diagnosable in -p / rpc sessions.
 		if (process.env.PI_SKILL_OPTIMIZER_DEBUG_PROGRESS) console.error(`[skill-optimizer:${type}] ${message}`);
 	};
@@ -922,7 +923,8 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		setActiveToolsByOptimizer(ordered);
 	};
 
-	const initProfile = async (ctx: Parameters<Parameters<ExtensionAPI["registerCommand"]>[1]["handler"]>[1], operation: InitOperation): Promise<void> => {
+	/** Returns the ready catalog size only after a fully successful init. */
+	const initProfile = async (ctx: ExtensionCommandContext, operation: InitOperation): Promise<number | undefined> => {
 		const signal = operation.controller.signal;
 		const projectDir = trustedProjectDir(ctx);
 		const checkScope = (): void => {
@@ -934,7 +936,6 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 			if (!signal.aborted && activeInit === operation) return false;
 			if (activeInit === operation) {
 				reportInitProgress(ctx, `skill-optimizer: init cancelled; ${savedCount} skills saved; run /skill-optimizer init to resume`, "warning");
-				operation.progress?.finish("cancelled");
 			}
 			return true;
 		};
@@ -997,7 +998,7 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		});
 		if (!forceFull && changed.length === 0 && removed.length === 0 && !scopeRepair) {
 			reportInitProgress(ctx, `skill-optimizer: init done: profile already current (${skills.length} skills)`);
-			return;
+			return skills.length;
 		}
 
 		const batchLimits = {
@@ -1008,14 +1009,13 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		const changedNames = new Set(changed);
 		const targetSkills = refs.filter((skill) => changedNames.has(skill.name));
 		const batches = targetSkills.length > 0 ? batchSkillsByWeight(targetSkills, batchLimits) : [];
-		if (ctx.hasUI) {
-			initProgress = createInitProgress(ctx.ui, {
+		if (ctx.hasUI && targetSkills.length > 0) {
+			operation.progress = createInitProgress(ctx.ui, {
 				total: targetSkills.length,
-				alreadyCurrent: skills.length - targetSkills.length,
 				catalogTotal: skills.length,
-				model: `${model.provider}/${model.id}`,
+				model: model.id,
+				startedAt: operation.startedAt,
 			});
-			operation.progress = initProgress;
 		}
 		// A schema upgrade is not a source change. Keep still-valid user data until its
 		// replacement batch succeeds; an interrupted init must not erase a working profile.
@@ -1073,17 +1073,17 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 			reportInitProgress(ctx, `skill-optimizer: init saved ${removed.length} removal(s)`, "info", false);
 		}
 
+		let lastBatchFailure: string | undefined;
 		if (changed.length > 0) {
 			const systemPrompt = INIT_PROFILE_PROMPT;
 			let result: Awaited<ReturnType<typeof generateProfileInBatches>>;
-			let lastBatchFailure: string | undefined;
 			try {
 				result = await generateProfileInBatches(
 					targetSkills,
 					batchLimits,
 					async (batch, _index, _total, attempt, { label, previousFailure }) => {
 						checkScope();
-						operation.progress?.startAttempt(label, attempt, batch.length);
+						operation.progress?.startAttempt(label, attempt);
 						reportInitProgress(
 							ctx,
 							`skill-optimizer: init ${label} starting (${batch.length} skills${attempt > 1 ? `, attempt ${attempt}` : ""})`,
@@ -1101,10 +1101,9 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 						try {
 							const response = await runInitBatch(ctx.modelRegistry, model, { systemPrompt, messages: [message] }, {
 								signal,
-								onActivity: (kind, chars) => operation.progress?.activity(kind, chars),
+								onActivity: (kind) => operation.progress?.activity(kind),
 							});
 							signal.throwIfAborted();
-							operation.progress?.report(`Validating batch ${label}`);
 							const outcome = interpretBatchResponse(response, batch);
 							if (outcome.status === "failed") {
 								return outcome;
@@ -1125,17 +1124,16 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 						signal.throwIfAborted();
 						if (event.type === "rejected") {
 							const recovering = event.willRetry || event.willSplit;
-							lastBatchFailure = `${event.label} attempt ${event.attempt}: ${event.reason}`;
+							if (!recovering) lastBatchFailure = `batch ${event.label} · ${event.reason}`;
 							reportInitProgress(
 								ctx,
 								`skill-optimizer: init ${event.label} attempt ${event.attempt} ${event.reason}${event.willRetry ? "; retrying" : event.willSplit ? "; splitting into smaller batches" : ""}`,
 								"warning",
-								!recovering,
+								!recovering && ctx.mode !== "tui",
 							);
 							return;
 						}
 						const applied = changed.filter((name) => event.applied.has(name));
-						operation.progress?.report(`Saving batch ${event.label}`);
 						persist(event.partial, applied);
 						appliedChanged = applied;
 						partial = event.partial;
@@ -1158,10 +1156,9 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 			}
 			if (cancelled()) return;
 			if (!result) {
-				let profile = checkpointedProfile;
-				if (!profile) {
+				if (!checkpointedProfile) {
 					try {
-						profile = persist(EMPTY_PROFILE, []);
+						persist(EMPTY_PROFILE, []);
 					} catch (error) {
 						reportInitProgress(
 							ctx,
@@ -1173,7 +1170,7 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 				}
 				reportInitProgress(
 					ctx,
-					`skill-optimizer: init failed: every batch failed (${lastBatchFailure ?? "unknown batch failure"}); ${changed.length} changed skill(s) left inactive for retry; ${profileSummary(profile)}`,
+					`skill-optimizer: init failed: every batch failed (${lastBatchFailure ?? "unknown batch failure"}). Run /skill-optimizer init to retry.`,
 					"error",
 				);
 				return;
@@ -1201,15 +1198,18 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 				return;
 			}
 		}
-		const appliedChangedSet = new Set(appliedChanged);
-		const failedChanged = changed.filter((name) => !appliedChangedSet.has(name));
+		const failedChanged = changed.filter((name) => !finalApplied.has(name));
+		if (ctx.mode === "tui" && failedChanged.length > 0) {
+			reportInitProgress(ctx, `skill-optimizer · init incomplete · ${failedChanged.length} pending · ${lastBatchFailure ?? "batch failed"}\nRun /skill-optimizer init to resume.`, "warning");
+			return;
+		}
 		const newCount = appliedChanged.filter((name) => !Object.prototype.hasOwnProperty.call(storedHashes, name)).length;
 		reportInitProgress(
 			ctx,
 			`skill-optimizer: init ${failedChanged.length > 0 ? "incomplete" : "done"} v${INIT_VERSION} +${newCount}, ~${appliedChanged.length - newCount}, -${removed.length}, retry ${failedChanged.length}; ${profileSummary(profile)}${failedChanged.length > 0 ? "; run /skill-optimizer init to retry remaining skills" : ""}`,
 			failedChanged.length > 0 ? "warning" : "info",
 		);
-		operation.progress?.finish(failedChanged.length > 0 ? "incomplete" : "done");
+		return failedChanged.length ? undefined : skills.length;
 	};
 
 	pi.on("session_start", (_event, ctx) => {
@@ -1561,7 +1561,7 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 				if (!activeInit) ctx.ui.notify("skill-optimizer: no init is running", "info");
 				else {
 					activeInit.controller.abort();
-					ctx.ui.notify("skill-optimizer: init cancellation requested", "info");
+					if (ctx.mode !== "tui") ctx.ui.notify("skill-optimizer: init cancellation requested", "info");
 				}
 				return;
 			}
@@ -1570,21 +1570,24 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 					ctx.ui.notify("skill-optimizer: init already running; use /skill-optimizer cancel to stop it", "warning");
 					return;
 				}
-				initProgress?.dispose();
-				initProgress = undefined;
-				const operation: InitOperation = { controller: new AbortController(), ctx };
+				clearInitWork();
+				const operation: InitOperation = { controller: new AbortController(), startedAt: Date.now() };
 				activeInit = operation;
 				const parentSignal = ctx.signal;
 				const abortFromParent = (): void => operation.controller.abort();
 				parentSignal?.addEventListener("abort", abortFromParent, { once: true });
 				if (parentSignal?.aborted) operation.controller.abort();
+				let ready: number | undefined;
 				try {
-					await initProfile(ctx, operation);
+					ready = await initProfile(ctx, operation);
 				} finally {
 					parentSignal?.removeEventListener("abort", abortFromParent);
 					if (activeInit === operation) {
-						operation.progress?.finish(operation.controller.signal.aborted ? "cancelled" : "failed");
+						operation.progress?.dispose();
 						activeInit = undefined;
+						if (ready !== undefined && ctx.mode === "tui") {
+							dismissInitResult = showInitSuccess(ctx.ui, ready, operation.startedAt);
+						}
 						updateStatus(ctx);
 					}
 				}

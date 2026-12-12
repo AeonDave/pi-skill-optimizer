@@ -2,6 +2,10 @@
 
 All notable changes are documented here.
 
+## 3.2.6 - 2026-12-12
+
+- Keep init progress to two lines above the editor. A single success message clears after three seconds. Failed, incomplete and cancelled runs clear the widget and leave one notification.
+
 ## 3.2.5 - 2026-12-12
 
 - Target Pi 1.10.0. Qualify skill discovery and tool activation on that host, including optimizer search while an MCP namespace is connecting and codemode calls once its tools arrive.

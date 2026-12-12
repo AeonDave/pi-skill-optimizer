@@ -14,7 +14,7 @@ pi install npm:@aeondave/pi-skill-optimizer
 | Need | Command |
 | --- | --- |
 | Install only in this project | `pi install -l npm:@aeondave/pi-skill-optimizer` |
-| Pin version 3.2.5 | `pi install npm:@aeondave/pi-skill-optimizer@3.2.5` |
+| Pin version 3.2.6 | `pi install npm:@aeondave/pi-skill-optimizer@3.2.6` |
 | Update an unpinned install | `pi update npm:@aeondave/pi-skill-optimizer` |
 
 Restart Pi after installing or updating, then run `/skill-optimizer` to inspect
@@ -176,9 +176,11 @@ new duplicates stay verbatim and earlier handles still resolve.
 
 ## Routing profile initialization
 
-`init` uses the selected Pi model and may incur provider cost. In an interactive session, it shows a live widget above the editor, independently of the footer or theme, and notifies at start and completion. The percentage counts only this run's target skills that were validated and saved; overall catalog coverage is displayed separately. The widget also shows the model, current batch/attempt, elapsed time and time since the last stream event. It refreshes once per second even before the first response; thinking/output character counts indicate activity and never count as completed skills. A stream-start event does not establish a network connection or completed skill. Raw thinking and JSON are not displayed or retained by the activity tracker. This is an optimizer-owned model job, separate from persona delegation.
+`init` uses the selected Pi model and may incur provider cost. In the TUI, two lines above the editor show progress independently of the footer or theme. The percentage counts only this run's validated, saved skills. When some cards are already current, a separate count shows overall coverage. The second line shows the batch, model, phase and cancel command. Retry numbers appear only on later attempts. After 15 seconds without stream activity, a quiet timer appears. The widget refreshes once per second. It never displays or records raw thinking or JSON.
 
-Use `/skill-optimizer cancel` to stop the current init without losing saved batches. A second init cannot overlap the first within a session. Session replacement, reload and shutdown cancel the operation and clear its widget; late responses cannot save profiles or repaint an old session. A completed, failed or cancelled widget retains the actual final percentage until the next init or session teardown.
+On success a single line shows the ready skill count for three seconds and disappears. Run `/skill-optimizer` for details. Errors, incomplete runs and cancellation leave a notification and clear the widget immediately. RPC clients still receive explicit start and completion notifications for a generation run.
+
+Use `/skill-optimizer cancel` to stop the current init without losing saved batches. Only one init can run per session. Session replacement, reload and shutdown cancel the operation and clear its widget. Late responses cannot save profiles or repaint an old session.
 
 Initial batches contain at most 20 skills and 32 KiB of serialized skill JSON, including escaping and framing. Descriptions are kept complete; a single oversized skill remains intact in its own batch. This is a skill-input budget, not a cap on the full provider request, validation feedback, or model tokens.
 

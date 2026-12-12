@@ -4,10 +4,9 @@ import { test } from "node:test";
 import type { Context } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ModelResponse } from "../src/generate.ts";
-import { runInitBatch } from "../src/init-worker.ts";
+import { runInitBatch, type InitActivity } from "../src/init-worker.ts";
 
 type Registry = Pick<ExtensionContext["modelRegistry"], "stream">;
-type Activity = ["connected" | "thinking" | "text", number?];
 interface StreamEvent { type: string; delta?: string }
 interface FakeStream extends AsyncIterable<StreamEvent> { result(): Promise<ModelResponse> }
 const model = { provider: "fixture", id: "fixture" } as NonNullable<ExtensionContext["model"]>;
@@ -34,7 +33,7 @@ function events(values: StreamEvent[], result = completed): FakeStream {
 
 test("init worker forwards the original request and returns only the authoritative result", async () => {
 	const controller = new AbortController();
-	const activity: Activity[] = [];
+	const activity: InitActivity[] = [];
 	let calls = 0;
 	const result = await runInitBatch(registry(events([
 		{ type: "start" }, { type: "thinking_delta", delta: "private reasoning" },
@@ -45,10 +44,10 @@ test("init worker forwards the original request and returns only the authoritati
 		assert.equal(args[0], model);
 		assert.equal(args[1], context);
 		assert.deepEqual(args[2], { signal: controller.signal });
-	}), model, context, { signal: controller.signal, onActivity: (...args) => { activity.push(args); } });
+	}), model, context, { signal: controller.signal, onActivity: (kind) => { activity.push(kind); } });
 	assert.equal(calls, 1);
 	assert.equal(result, completed);
-	assert.deepEqual(activity, [["connected"], ["thinking", 17], ["text", 24]]);
+	assert.deepEqual(activity, ["start", "thinking", "text"]);
 });
 
 test("init worker preserves an authoritative provider error result", async () => {
@@ -79,14 +78,14 @@ test("init worker aborts promptly while the stream is silent and suppresses late
 	const remove = t.mock.method(controller.signal, "removeEventListener");
 	const pending = deferred<IteratorResult<StreamEvent>>();
 	const started = deferred<void>();
-	const activity: Activity[] = [];
+	const activity: InitActivity[] = [];
 	let resultCalls = 0;
 	const stream: FakeStream = {
 		[Symbol.asyncIterator]() { return { next() { started.resolve(); return pending.promise; } }; },
 		async result() { resultCalls++; return completed; },
 	};
 	const job = runInitBatch(registry(stream), model, context, {
-		signal: controller.signal, onActivity: (...args) => { activity.push(args); },
+		signal: controller.signal, onActivity: (kind) => { activity.push(kind); },
 	});
 	await started.promise;
 	controller.abort();
@@ -137,11 +136,11 @@ test("init worker propagates provider failures and always removes its abort list
 
 test("init worker stops when an activity callback cancels the job", async () => {
 	const controller = new AbortController();
-	const activity: Activity[] = [];
+	const activity: InitActivity[] = [];
 	await assert.rejects(runInitBatch(registry(events([{ type: "start" }, { type: "text_delta", delta: "late" }])), model, context, {
-		signal: controller.signal, onActivity: (...args) => { activity.push(args); controller.abort(); },
+		signal: controller.signal, onActivity: (kind) => { activity.push(kind); controller.abort(); },
 	}), { name: "AbortError" });
-	assert.deepEqual(activity, [["connected"]]);
+	assert.deepEqual(activity, ["start"]);
 });
 
 test("init worker treats cancellation during stream creation as terminal even if the provider throws", async () => {

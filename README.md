@@ -53,7 +53,7 @@ See also [long-session timings](BENCHMARK.md#cost-of-unchanged-history) and [dup
 /skill-optimizer init
 ```
 
-**Init uses your current Pi model and may incur provider cost.** A panel above the editor shows saved progress, the current batch and model, elapsed time, and provider activity while it works.
+**Init uses your current Pi model and may incur provider cost.** Two lines above the editor track saved skills, the current batch, model activity and elapsed time. The success message disappears after three seconds. Run `/skill-optimizer` for the full profile summary.
 
 Init saves each completed batch. To pause setup, run the following command.
 
