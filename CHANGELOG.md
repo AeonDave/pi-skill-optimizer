@@ -2,7 +2,7 @@
 
 All notable changes are documented here.
 
-## Unreleased
+## 3.2.5 - 2026-12-12
 
 - Target Pi 1.10.0. Qualify skill discovery and tool activation on that host, including optimizer search while an MCP namespace is connecting and codemode calls once its tools arrive.
 - Shorten the optional init prompt and topic directory. Ask the current model to choose topics by meaning across languages and keep distinguishing conditions in summaries. The compact index still works without init.
