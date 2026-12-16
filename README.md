@@ -61,6 +61,8 @@ Init saves each completed batch. To pause setup, run the following command.
 /skill-optimizer cancel
 ```
 
+After adding, editing or removing skill files, run `/reload` first. Use `/skill-optimizer` to preview changes, then `/skill-optimizer init` to apply them. The result shows added, updated and removed counts (for example, `+2 ~3 -1`) or `already current`. Confirm removals only if Pi has loaded the full library: a filtered session can hide installed skills. [Removal safeguards and RPC](docs/CONFIGURATION.md#routing-profile-initialization)
+
 Run init again to finish missing work or refresh changed skills. Skills without a current card remain available under `unclassified`. If two skills sound alike, include the condition that distinguishes them in their descriptions.
 
 For example, given “Unisci i documenti scansionati”, the model can browse `office` and compare English summaries even when a text search finds no shared words. The plugin needs no translations or extra model call to choose a topic. [Multilingual trial with and without init](BENCHMARK.md#multilingual-discovery-with-and-without-init)

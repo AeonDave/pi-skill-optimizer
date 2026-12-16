@@ -1,6 +1,9 @@
+import type { Skill } from "@earendil-works/pi-coding-agent";
 import type { ProfileWrite, StoredProfile } from "./persistence.ts";
 import {
+	diffSkills,
 	EMPTY_PROFILE,
+	mergeProfiles,
 	splitProfileByScope,
 	type SkillOptimizerProfile,
 } from "./profile.ts";
@@ -44,6 +47,40 @@ export function needsProfileScopeRepair(options: {
 		if (!options.projectNames.has(name)) return true;
 	}
 	return false;
+}
+
+/** Plan from Pi's eligible catalog only. Status and init must agree even on interrupted migrations. */
+export function planInitProfile(
+	skills: readonly Skill[],
+	paths: { global: string; project: string },
+	global: StoredProfile,
+	project: StoredProfile | undefined,
+	initVersion: number,
+) {
+	const baseProfile = project?.exists ? mergeProfiles(global.profile, project.profile) : global.profile;
+	const storedHashes = project?.exists ? { ...global.hashes, ...project.hashes } : global.hashes;
+	const forceFull = !global.exists || global.initVersion !== initVersion
+		|| (!!project?.exists && project.initVersion !== initVersion);
+	const { changed: sourceChanges, removed: removedHashes, hashes } = diffSkills(skills, storedHashes);
+	const cards = baseProfile.catalog?.cards ?? {};
+	// Migrations can leave cards without hashes and hashes without usable cards.
+	const removed = [...new Set([
+		...removedHashes,
+		...Object.keys(cards).filter((name) => !Object.hasOwn(hashes, name)),
+	])];
+	const pending = new Set(sourceChanges);
+	const targetSkills = skills
+		.filter(({ name }) => forceFull || pending.has(name) || !Object.hasOwn(cards, name)
+			|| cards[name].sourceHash !== hashes[name])
+		.map(({ name, description }) => ({ name, description }));
+	const changed = targetSkills.map(({ name }) => name);
+	const added = changed.filter((name) => !Object.hasOwn(storedHashes, name)).length;
+	const projectNames = new Set(skills.filter((skill) => skill.sourceInfo.scope === "project").map(({ name }) => name));
+	const scopeRepair = needsProfileScopeRepair({ paths, projectNames, global, project });
+	return {
+		baseProfile, storedHashes, hashes, sourceChanges, forceFull, targetSkills, changed, removed, projectNames, scopeRepair,
+		summary: { total: skills.length, added, updated: changed.length - added, removed: removed.length, scopeRepair },
+	};
 }
 
 /** Build the complete global/project checkpoint from one merged profile snapshot. */

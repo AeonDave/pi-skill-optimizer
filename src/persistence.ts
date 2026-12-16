@@ -265,6 +265,27 @@ export function saveUsageDelta(path: string, delta: SkillUsageStats, pruneOption
 	});
 }
 
+/** Only forget explicitly retired entries that have not changed since the user was asked. */
+export function forgetRetiredUsage(path: string, expected: SkillUsageStats): number {
+	if (Object.keys(expected).length === 0) return 0;
+	return withFileLocks([path], () => {
+		const file = readJson(path) as { version?: unknown; skills?: SkillUsageStats } | undefined;
+		if (file === undefined) return 0;
+		if (file?.version !== 1 || !file.skills || typeof file.skills !== "object" || Array.isArray(file.skills)) {
+			throw new Error("Unrecognized usage format; history retained");
+		}
+		let count = 0;
+		for (const [name, before] of Object.entries(expected)) {
+			const current = Object.hasOwn(file.skills, name) ? file.skills[name] : undefined;
+			if (current?.count !== before.count || current.lastUsed !== before.lastUsed) continue;
+			delete file.skills[name];
+			count++;
+		}
+		if (count) writeJsonAtomic(path, { ...file, updatedAt: new Date().toISOString() });
+		return count;
+	});
+}
+
 export function pruneUsageFile(path: string, options: UsagePruneOptions): SkillUsageStats {
 	return withFileLocks([path], () => {
 		const current = loadUsageFile(path);

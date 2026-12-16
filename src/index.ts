@@ -1,3 +1,5 @@
+import { statSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import type { BeforeAgentStartEvent, ContextWithSystemEvent, ExtensionAPI, ExtensionCommandContext, ExtensionContext, Skill as PiSkill } from "@earendil-works/pi-coding-agent";
 import { getCurrentSystemMessage, type UserMessage } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
@@ -36,9 +38,9 @@ import {
 	type InitReadiness,
 	type InitReadinessInput,
 } from "./init-readiness.ts";
-import { buildInitProfileWrites, needsProfileScopeRepair } from "./init-profile.ts";
+import { buildInitProfileWrites, planInitProfile } from "./init-profile.ts";
 import { INIT_PROFILE_PROMPT, INIT_PROFILE_VERSION } from "./init-prompt.ts";
-import { createInitProgress, showInitSuccess, type InitProgress } from "./init-progress.ts";
+import { createInitProgress, showInitSuccess, type InitProgress, type InitSuccess } from "./init-progress.ts";
 import { runInitBatch } from "./init-worker.ts";
 import { awaitModelCall } from "./model-call.ts";
 import { reduceToolOutput, type OutputExtraction } from "./output-pipeline.ts";
@@ -53,6 +55,7 @@ import {
 	cleanupTemporaryOutputs,
 	ConcurrentFileUpdateError,
 	fileExists,
+	forgetRetiredUsage,
 	loadStatsSnapshot,
 	loadUsageFile,
 	pruneUsageFile,
@@ -67,7 +70,6 @@ import {
 } from "./persistence.ts";
 import {
 	computeFinalHashes,
-	diffSkills,
 	EMPTY_PROFILE,
 	mergeIncrementalProfile,
 	mergeProfiles,
@@ -229,6 +231,30 @@ function skillInputs(skills: readonly PiSkill[], projectDir: string | undefined)
 		seen.add(skill.name);
 		return true;
 	});
+}
+
+/** Explicit commands only. Pi owns discovery, trust, and reload; never scan for unregistered files. */
+function catalogWarning(skills: readonly PiSkill[], loadedAt: number): string | undefined {
+	const now = Date.now();
+	let missing = 0;
+	let modified = 0;
+	for (const { filePath } of skills) {
+		if (!filePath || !isAbsolute(filePath)) continue;
+		try {
+			const stat = statSync(filePath);
+			if (!stat.isFile()) missing++;
+			else if (Math.floor(stat.mtimeMs) > loadedAt && stat.mtimeMs <= now) modified++;
+		} catch {
+			missing++;
+		}
+	}
+	if (!missing && !modified) return;
+	return `Pi's skill catalog may be stale (${missing} missing or inaccessible, ${modified} modified). Run /reload, then /skill-optimizer init.`;
+}
+
+function removalPreview(names: readonly string[]): string {
+	const preview = names.slice(0, 5).map((name) => name.slice(0, 48).replace(/[^\p{L}\p{N}_.-]/gu, "?"));
+	return preview.join(", ") + (names.length > preview.length ? ` and ${names.length - preview.length} more` : "");
 }
 
 /** Only request prefetch uses the frozen prior. Explicit searches see new evidence immediately. */
@@ -417,6 +443,7 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 	const statsBase = new Map<string, SavedStats>();
 	let lastFlushAt = 0;
 	type InitOperation = { controller: AbortController; startedAt: number; progress?: InitProgress };
+	let catalogLoadedAt = Number.POSITIVE_INFINITY;
 	let activeInit: InitOperation | undefined;
 	let dismissInitResult: (() => void) | undefined;
 	const clearInitWork = (): void => {
@@ -923,8 +950,8 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		setActiveToolsByOptimizer(ordered);
 	};
 
-	/** Returns the ready catalog size only after a fully successful init. */
-	const initProfile = async (ctx: ExtensionCommandContext, operation: InitOperation): Promise<number | undefined> => {
+	/** Only a fully committed init gets a success receipt. */
+	const initProfile = async (ctx: ExtensionCommandContext, operation: InitOperation, prune: boolean): Promise<InitSuccess | undefined> => {
 		const signal = operation.controller.signal;
 		const projectDir = trustedProjectDir(ctx);
 		const checkScope = (): void => {
@@ -940,17 +967,19 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 			return true;
 		};
 		if (cancelled()) return;
-		if (!ctx.model) {
-			reportInitProgress(ctx, "skill-optimizer: init failed: no model selected", "error");
-			return;
-		}
 		const model = ctx.model;
-		const skills = skillInputs(ctx.getSystemPromptOptions().skills ?? [], projectDir);
+		const registered = ctx.getSystemPromptOptions().skills ?? [];
+		const skills = skillInputs(registered, projectDir);
 		if (skills.length === 0) {
 			reportInitProgress(ctx, "skill-optimizer: init failed: no model-invocable skills found", "warning");
 			return;
 		}
 		const paths = getProfilePaths(projectDir);
+		const warning = catalogWarning(skills, catalogLoadedAt);
+		if (warning) {
+			reportInitProgress(ctx, `skill-optimizer: init stopped: ${warning}`, "warning");
+			return;
+		}
 		let stored: ReturnType<typeof readStoredProfile>;
 		let projectStored: ReturnType<typeof readStoredProfile> | undefined;
 		try {
@@ -960,45 +989,56 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 			reportInitProgress(ctx, `skill-optimizer: init failed: profile read failed (${(error as Error).message})`, "error");
 			return;
 		}
-		const baseProfile = projectStored?.exists ? mergeProfiles(stored.profile, projectStored.profile) : stored.profile;
 		let globalRevision = stored.revision;
 		let projectRevision = projectStored?.revision ?? null;
-		const storedHashes = projectStored?.exists ? { ...stored.hashes, ...projectStored.hashes } : stored.hashes;
-		const forceFull = !stored.exists
-			|| stored.initVersion !== INIT_VERSION
-			|| (!!projectStored?.exists && projectStored.initVersion !== INIT_VERSION);
-		const refs = skills.map((skill) => ({ name: skill.name, description: skill.description }));
-		const { changed: sourceChanges, removed: removedHashes, hashes } = diffSkills(refs, storedHashes);
-		const changed = forceFull ? refs.map(({ name }) => name) : [...sourceChanges];
-		// A version bump regenerates current owners but still has to prune retired ones.
-		// A previous migration may already have removed the hash while leaving the card.
-		const removed = [...new Set([
-			...removedHashes,
-			...Object.keys(baseProfile.catalog?.cards ?? {}).filter((name) => !Object.hasOwn(hashes, name)),
-		])];
-		// Hash coverage alone no longer proves init completion: an interrupted or edited
-		// v6 profile can have hashes but no usable semantic cards. Repair only those owners.
-		const changedSet = new Set(changed);
-		for (const skill of refs) {
-			const card = Object.prototype.hasOwnProperty.call(baseProfile.catalog?.cards ?? {}, skill.name)
-				? baseProfile.catalog?.cards[skill.name] : undefined;
-			if (!changedSet.has(skill.name) && card?.sourceHash !== hashes[skill.name]) {
-				changed.push(skill.name);
-				changedSet.add(skill.name);
+		const {
+			baseProfile, storedHashes, hashes, sourceChanges, forceFull, targetSkills, changed, removed, projectNames,
+			scopeRepair, summary,
+		} = planInitProfile(skills, paths, stored, projectStored, INIT_VERSION);
+		if (!changed.length && !removed.length && !scopeRepair) {
+			reportInitProgress(ctx, `skill-optimizer: init done: profile already current (${skills.length} skills)`);
+			return summary;
+		}
+		if (changed.length && !model) {
+			reportInitProgress(ctx, "skill-optimizer: init failed: no model selected", "error");
+			return;
+		}
+
+		// History is shared across workspaces. Never prune by catalog absence alone.
+		const usagePath = getGlobalUsagePath();
+		let retiredUsage: SkillUsageStats = {};
+		let usageRemoved = 0;
+		if (removed.length) {
+			const registeredNames = new Set(registered.map(({ name }) => name));
+			const globalRetirements = new Set(removed.filter((name) =>
+				Object.hasOwn(stored.hashes, name) && !registeredNames.has(name)
+				&& !Object.hasOwn(projectStored?.hashes ?? {}, name)));
+			if (globalRetirements.size) {
+				try {
+					retiredUsage = Object.fromEntries(Object.entries(loadUsageFile(usagePath))
+						.filter(([name]) => globalRetirements.has(name)));
+				} catch (error) {
+					reportInitProgress(ctx, `skill-optimizer: cannot check usage history; init stopped (${(error as Error).message})`, "warning");
+					return;
+				}
 			}
 		}
-		const projectNames = new Set(skills
-			.filter((skill) => skill.sourceInfo.scope === "project")
-			.map((skill) => skill.name));
-		const scopeRepair = needsProfileScopeRepair({
-			paths,
-			projectNames,
-			global: stored,
-			project: projectStored,
-		});
-		if (!forceFull && changed.length === 0 && removed.length === 0 && !scopeRepair) {
-			reportInitProgress(ctx, `skill-optimizer: init done: profile already current (${skills.length} skills)`);
-			return skills.length;
+
+		// Absence from a filtered Pi session is not proof of deletion. Ask before any checkpoint or model call.
+		if (removed.length && !prune) {
+			const historyCount = Object.keys(retiredUsage).length;
+			const history = historyCount ? ` This also removes matching global usage history (${historyCount}).` : "";
+			const message = `${removed.length} missing from Pi's loaded catalog: ${removalPreview(removed)}.${history} If filtered, stop and reopen Pi with all skills enabled.`;
+			if (ctx.mode !== "tui" || !ctx.hasUI) {
+				reportInitProgress(ctx, `skill-optimizer: init stopped. ${message} To confirm removal, run /skill-optimizer init --prune.`, "warning");
+				return;
+			}
+			const confirmed = await ctx.ui.confirm("Remove missing skills from the saved profile?", message, { signal });
+			if (cancelled()) return;
+			if (!confirmed || trustedProjectDir(ctx) !== projectDir) {
+				reportInitProgress(ctx, "skill-optimizer: init cancelled; profile unchanged", "warning");
+				return;
+			}
 		}
 
 		const batchLimits = {
@@ -1006,10 +1046,8 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 			maxUtf8Bytes: DEFAULT_INIT_BATCH_MAX_UTF8_BYTES,
 			maxAttempts: DEFAULT_INIT_BATCH_MAX_ATTEMPTS,
 		};
-		const changedNames = new Set(changed);
-		const targetSkills = refs.filter((skill) => changedNames.has(skill.name));
 		const batches = targetSkills.length > 0 ? batchSkillsByWeight(targetSkills, batchLimits) : [];
-		if (ctx.hasUI && targetSkills.length > 0) {
+		if (ctx.hasUI && model && targetSkills.length > 0) {
 			operation.progress = createInitProgress(ctx.ui, {
 				total: targetSkills.length,
 				catalogTotal: skills.length,
@@ -1049,6 +1087,18 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 			retryAfter = 0;
 			savedCount = appliedSet.size;
 			operation.progress?.saved(savedCount);
+			// A rejected profile write must never remove history. Run once, after the first commit.
+			if (!checkpointedProfile && removed.length) {
+				const pending = pendingUsage.get(usagePath);
+				if (pending) {
+					for (const name of Object.keys(pending)) delete retiredUsage[name];
+				}
+				try {
+					usageRemoved = forgetRetiredUsage(usagePath, retiredUsage);
+				} catch (error) {
+					reportInitProgress(ctx, `skill-optimizer: profile saved; usage cleanup failed (${(error as Error).message})`, "warning");
+				}
+			}
 			checkpointedProfile = profile;
 			checkpointedApplied = appliedSet;
 			return profile;
@@ -1074,7 +1124,7 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		}
 
 		let lastBatchFailure: string | undefined;
-		if (changed.length > 0) {
+		if (changed.length > 0 && model) {
 			const systemPrompt = INIT_PROFILE_PROMPT;
 			let result: Awaited<ReturnType<typeof generateProfileInBatches>>;
 			try {
@@ -1206,13 +1256,14 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		const newCount = appliedChanged.filter((name) => !Object.prototype.hasOwnProperty.call(storedHashes, name)).length;
 		reportInitProgress(
 			ctx,
-			`skill-optimizer: init ${failedChanged.length > 0 ? "incomplete" : "done"} v${INIT_VERSION} +${newCount}, ~${appliedChanged.length - newCount}, -${removed.length}, retry ${failedChanged.length}; ${profileSummary(profile)}${failedChanged.length > 0 ? "; run /skill-optimizer init to retry remaining skills" : ""}`,
+			`skill-optimizer: init ${failedChanged.length > 0 ? "incomplete" : "done"} v${INIT_VERSION} +${newCount}, ~${appliedChanged.length - newCount}, -${removed.length}${usageRemoved ? `, usage -${usageRemoved}` : ""}, retry ${failedChanged.length}; ${profileSummary(profile)}${failedChanged.length > 0 ? "; run /skill-optimizer init to retry remaining skills" : ""}`,
 			failedChanged.length > 0 ? "warning" : "info",
 		);
-		return failedChanged.length ? undefined : skills.length;
+		return failedChanged.length ? undefined : { ...summary, usageRemoved };
 	};
 
 	pi.on("session_start", (_event, ctx) => {
+		catalogLoadedAt = Date.now();
 		outputWorkController.abort();
 		outputWorkController = new AbortController();
 		clearInitWork();
@@ -1565,7 +1616,7 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 				}
 				return;
 			}
-			if (command === "init") {
+			if (command === "init" || command === "init --prune") {
 				if (activeInit) {
 					ctx.ui.notify("skill-optimizer: init already running; use /skill-optimizer cancel to stop it", "warning");
 					return;
@@ -1577,9 +1628,9 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 				const abortFromParent = (): void => operation.controller.abort();
 				parentSignal?.addEventListener("abort", abortFromParent, { once: true });
 				if (parentSignal?.aborted) operation.controller.abort();
-				let ready: number | undefined;
+				let ready: InitSuccess | undefined;
 				try {
-					ready = await initProfile(ctx, operation);
+					ready = await initProfile(ctx, operation, command === "init --prune");
 				} finally {
 					parentSignal?.removeEventListener("abort", abortFromParent);
 					if (activeInit === operation) {
@@ -1593,7 +1644,8 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 				}
 				return;
 			}
-			const skills = skillInputs(ctx.getSystemPromptOptions().skills ?? [], trustedProjectDir(ctx));
+			const registered = ctx.getSystemPromptOptions().skills ?? [];
+			const skills = skillInputs(registered, trustedProjectDir(ctx));
 			if (command === "audit") {
 				const report = auditSkillDescriptions(skills.map((skill) => ({
 					name: skill.name,
@@ -1618,9 +1670,19 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 			const { path: statsPath, base } = ensureStatsBase();
 			const saved = addSavings(base.savings, pendingStats.get(statsPath)?.savings ?? EMPTY_SAVINGS);
 			const cache = addProviderCacheTelemetry(base.cache, pendingStats.get(statsPath)?.cache ?? EMPTY_PROVIDER_CACHE_TELEMETRY);
-			const prior = Object.keys(currentUsagePrior(state)).slice(0, 8);
+			const eligible = new Set(skills.map((skill) => skill.name));
+			const prior = Object.keys(currentUsagePrior(state)).filter((name) => eligible.has(name)).slice(0, 8);
+			const history = Object.keys(state.usage);
+			const registeredNames = new Set(registered.map(({ name }) => name));
+			const outside = history.filter((name) => !registeredNames.has(name)).length;
 			const configPaths = getConfigPaths(trustedProjectDir(ctx));
 			const profilePaths = getProfilePaths(trustedProjectDir(ctx));
+			const warning = catalogWarning(skills, catalogLoadedAt);
+			const unavailable = retryAfter !== 0 ? "unavailable (profile could not be read)"
+				: !skills.length ? "not available (no model-invocable skills)" : warning;
+			const plan = unavailable ? undefined : planInitProfile(
+				skills, profilePaths, state.globalStoredProfile, state.projectStoredProfile, INIT_VERSION,
+			);
 			const lines = [
 				"pi-skill-optimizer",
 				`  enabled:        ${isOptimizerDisabled() ? "no" : "yes"}`,
@@ -1630,10 +1692,15 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 				`  tools:          ${pi.getActiveTools().length}/${pi.getAllTools().length} active; optimizer_tool_search additive`,
 				`  output:         ${getOutputConfig(state.config).mode}; RTK ${rtkExtensionPresent() ? "detected per result" : "not detected"}`,
 				`  scope:          ${state.config.providers.join(", ") || "all providers"}`,
-				`  init readiness: ${retryAfter !== 0 ? "unavailable (profile could not be read)" : readiness.skillCount === 0 ? "not available (no model-invocable skills)" : initReadinessSummary(readiness)}`,
+				`  init readiness: ${unavailable ?? initReadinessSummary(readiness)}`,
+				...(plan ? [
+					`  init changes:   +${plan.summary.added} ~${plan.summary.updated} -${plan.removed.length}${plan.scopeRepair ? " (scope repair)" : ""}`,
+					...(plan.removed.length ? [`  missing in Pi:  ${removalPreview(plan.removed)} (confirm before pruning)`] : []),
+				] : []),
 				`  profile:        ${profileSummary(state.profile)}`,
 				`  critical:       ${state.profile.critical.join(", ") || "none"}`,
-				`  usage prior:    ${prior.join(", ") || "none"} (${Object.keys(state.usage).length} tracked)`,
+				`  usage prior:    ${prior.join(", ") || "none"}`,
+				`  usage history:  ${history.length} tracked, ${outside} outside current catalog`,
 				`  cache lifetime: requests ${cache.requests}, input ${cache.input}, output ${cache.output}, read ${cache.cacheRead}, write ${cache.cacheWrite}, cost ${cache.totalCost.toFixed(4)}`,
 				`  saved session:  ${totalSavings(sessionSaved)} chars (~${approxK(totalSavings(sessionSaved))} tok)`,
 				`  saved lifetime: ${totalSavings(saved)} chars (~${approxK(totalSavings(saved))} tok)`,

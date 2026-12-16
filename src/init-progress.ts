@@ -11,6 +11,8 @@ export interface InitProgress {
 	dispose(): void;
 }
 
+export type InitSuccess = { total: number; added: number; updated: number; removed: number; scopeRepair: boolean; usageRemoved?: number };
+
 const WIDGET_KEY = "skill-optimizer-init";
 const MAX_COUNTER = Number.MAX_SAFE_INTEGER;
 
@@ -45,9 +47,14 @@ function display(ui: WidgetUI, lines?: string[]): void {
 }
 
 /** Pi's TUI notifications stay in the transcript. A successful init needs only a brief receipt. */
-export function showInitSuccess(ui: WidgetUI, skills: number, startedAt: number): () => void {
+export function showInitSuccess(ui: WidgetUI, result: InitSuccess, startedAt: number): () => void {
 	const duration = elapsed(startedAt);
-	display(ui, [`skill-optimizer · ${skills} ${skills === 1 ? "skill" : "skills"} ready${duration === "0s" ? "" : ` · ${duration}`}`]);
+	const skills = result.total;
+	const summary = result.added || result.updated || result.removed
+		? `+${result.added} ~${result.updated} -${result.removed}`
+		: result.scopeRepair ? "scope repaired" : "already current";
+	const usage = result.usageRemoved ? ` · usage -${result.usageRemoved}` : "";
+	display(ui, [`skill-optimizer · ${skills} ${skills === 1 ? "skill" : "skills"} ready · ${summary}${usage}${duration === "0s" ? "" : ` · ${duration}`}`]);
 	const dismiss = (): void => {
 		if (timer === undefined) return;
 		clearTimeout(timer);

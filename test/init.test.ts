@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import type { ExtensionAPI, ExtensionContext, Skill } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, Skill } from "@earendil-works/pi-coding-agent";
 import skillOptimizer from "../src/index.ts";
 import { getProfilePaths } from "../src/config.ts";
 import { readStoredProfile, writeProfileFiles } from "../src/persistence.ts";
@@ -35,6 +35,10 @@ function registerExtension(): CommandHandler {
 	assert.ok(command);
 	return (args, ctx) => {
 		ctx.isProjectTrusted ??= () => true;
+		for (const skill of (ctx as ExtensionCommandContext).getSystemPromptOptions().skills ?? []) {
+			fs.mkdirSync(skill.baseDir, { recursive: true });
+			if (!existsSync(skill.filePath)) fs.writeFileSync(skill.filePath, "Fixture");
+		}
 		// These fixtures define final provider responses; expose them through Pi's
 		// streaming transport while live-stream behavior is covered in init-live.test.ts.
 		ctx.modelRegistry.stream = ((_model: NonNullable<ExtensionContext["model"]>, request: Parameters<ExtensionContext["modelRegistry"]["complete"]>[1]) => {
@@ -546,7 +550,7 @@ test("init removes retired owners during upgrades and repairs a leftover card wi
 			return stored;
 		};
 
-		await command("init", ctx);
+		await command("init --prune", ctx);
 		assert.equal(calls, 1);
 		const stored = assertCurrent();
 		writeProfileFiles([{
@@ -557,7 +561,7 @@ test("init removes retired owners during upgrades and repairs a leftover card wi
 			skillCount: 1, hashes: stored.hashes, expectedRevision: stored.revision,
 		}], INIT_PROFILE_VERSION);
 
-		await command("init", ctx);
+		await command("init --prune", ctx);
 		assert.equal(calls, 1, "orphaned cards can be repaired from source ownership without regenerating valid cards");
 		assertCurrent();
 	} finally {

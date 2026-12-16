@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as nextTick } from "node:timers/promises";
@@ -7,8 +7,8 @@ import { test } from "node:test";
 import type { ExtensionAPI, ExtensionContext, Skill } from "@earendil-works/pi-coding-agent";
 import skillOptimizer from "../src/index.ts";
 import { CATALOG_TAGS } from "../src/catalog.ts";
-import { getProfilePaths } from "../src/config.ts";
-import { readStoredProfile } from "../src/persistence.ts";
+import { getGlobalUsagePath, getProfilePaths } from "../src/config.ts";
+import { loadUsageFile, readStoredProfile, saveUsageDelta } from "../src/persistence.ts";
 
 function liveRuntime(skillCount = 2, immediateCalls = 0, options: { mode?: "tui" | "rpc"; failAt?: number } = {}) {
 	const root = mkdtempSync(join(tmpdir(), "sko-init-live-"));
@@ -31,6 +31,10 @@ function liveRuntime(skillCount = 2, immediateCalls = 0, options: { mode?: "tui"
 		filePath: join(root, `skill_${index}`, "SKILL.md"), baseDir: join(root, `skill_${index}`),
 		disableModelInvocation: false, sourceInfo: { scope: "user" },
 	})) as unknown as Skill[];
+	for (const skill of skills) {
+		mkdirSync(skill.baseDir, { recursive: true });
+		writeFileSync(skill.filePath, "Fixture");
+	}
 	const widgets: Array<string[] | undefined> = [];
 	const notices: string[] = [];
 	const statuses: Array<string | undefined> = [];
@@ -39,6 +43,7 @@ function liveRuntime(skillCount = 2, immediateCalls = 0, options: { mode?: "tui"
 	const blocked = new Promise<void>((resolve) => { release = resolve; });
 	const ctx = {
 		isProjectTrusted: () => true,
+		sessionManager: { getBranch: () => [] },
 		cwd: root, mode: options.mode ?? "tui", hasUI: true, model: { provider: "test", id: "test-model" },
 		modelRegistry: {
 			complete(model: unknown, request: { messages: Array<{ content: Array<{ text: string }> }> }) {
@@ -77,7 +82,7 @@ function liveRuntime(skillCount = 2, immediateCalls = 0, options: { mode?: "tui"
 		},
 	} as unknown as ExtensionContext;
 	return {
-		root, ctx, command: (args: string) => command(args, ctx), handlers, widgets, notices, statuses,
+		root, ctx, skills, command: (args: string) => command(args, ctx), handlers, widgets, notices, statuses,
 		calls: () => calls, release,
 		cleanup() {
 			handlers.get("session_shutdown")?.({}, ctx);
@@ -110,7 +115,7 @@ test("init is visible above the editor before the first response and heartbeat n
 		assert.doesNotMatch(after, /private thinking|private JSON/);
 		runtime.release();
 		await running;
-		assert.deepEqual(runtime.widgets.at(-1), ["skill-optimizer · 2 skills ready · 3s"]);
+		assert.deepEqual(runtime.widgets.at(-1), ["skill-optimizer · 2 skills ready · +2 ~0 -0 · 3s"]);
 		assert.deepEqual(runtime.notices, [], "successful init must not leave duplicate messages in chat");
 		assert.ok(runtime.statuses.every((value) => !value?.includes("init")), "no duplicate footer progress");
 		assert.equal(Object.keys(readStoredProfile(getProfilePaths(runtime.root).global).hashes).length, 2);
@@ -158,13 +163,206 @@ test("a second init owns its own temporary result, including when the catalog is
 		await runtime.command("init");
 		assert.equal(runtime.calls(), 1);
 		t.mock.timers.tick(1_000);
-		assert.deepEqual(runtime.widgets.at(-1), ["skill-optimizer · 1 skill ready"]);
+		assert.deepEqual(runtime.widgets.at(-1), ["skill-optimizer · 1 skill ready · already current"]);
 		assert.deepEqual(runtime.notices, []);
 		await runtime.handlers.get("session_shutdown")?.({}, runtime.ctx);
 		assert.equal(runtime.widgets.at(-1), undefined);
 		const count = runtime.widgets.length;
 		t.mock.timers.tick(10_000);
 		assert.equal(runtime.widgets.length, count);
+	} finally { runtime.cleanup(); }
+});
+
+test("status and init refuse a missing registered file until Pi reloads, then report confirmed removals", async () => {
+	const runtime = liveRuntime(2, 1);
+	try {
+		await runtime.command("init");
+		const path = getProfilePaths(runtime.root).global;
+		const before = readStoredProfile(path);
+		rmSync(runtime.skills[1]!.filePath);
+		await runtime.command("");
+		assert.match(runtime.notices.at(-1)!, /init readiness: .*\/reload/);
+		await runtime.command("init");
+		assert.match(runtime.notices.at(-1)!, /\/reload/);
+		assert.equal(runtime.widgets.at(-1), undefined);
+		assert.deepEqual(readStoredProfile(path), before);
+		runtime.skills.pop(); // Pi's catalog after /reload
+		await runtime.command("");
+		assert.match(runtime.notices.at(-1)!, /init changes:\s+\+0 ~0 -1/);
+		runtime.ctx.ui.confirm = async (_title, message) => {
+			assert.match(message, /skill_1/);
+			return true;
+		};
+		await runtime.command("init");
+		assert.match(runtime.widgets.at(-1)![0]!, /^skill-optimizer · 1 skill ready · \+0 ~0 -1(?: · \d+s)?$/);
+		assert.deepEqual(Object.keys(readStoredProfile(path).hashes), ["skill_0"]);
+		assert.equal(runtime.calls(), 1);
+	} finally { runtime.cleanup(); }
+});
+
+test("confirmed init forgets only matching global history and reports other historical names separately", async () => {
+	const runtime = liveRuntime(3, 1);
+	try {
+		await runtime.command("init");
+		const path = getGlobalUsagePath();
+		const entry = { count: 5, lastUsed: Date.now() };
+		const original = saveUsageDelta(path, { skill_0: entry, skill_1: entry, skill_2: entry, elsewhere: entry });
+		runtime.skills.pop();
+		runtime.skills[1]!.disableModelInvocation = true;
+		await runtime.command("");
+		assert.match(runtime.notices.at(-1)!, /usage history:.*2 outside.*catalog/);
+		assert.deepEqual(loadUsageFile(path), original);
+		runtime.ctx.ui.confirm = async () => false;
+		await runtime.command("init");
+		assert.deepEqual(loadUsageFile(path), original);
+		runtime.ctx.ui.confirm = async (_title, message) => {
+			assert.match(message, /usage history/);
+			return true;
+		};
+		await runtime.command("init");
+		assert.deepEqual(loadUsageFile(path), { skill_0: entry, skill_1: entry, elsewhere: entry });
+		assert.match(runtime.widgets.at(-1)![0]!, /usage -1/);
+		await runtime.command("init");
+		assert.match(runtime.widgets.at(-1)![0]!, /already current/);
+		assert.deepEqual(loadUsageFile(path), { skill_0: entry, skill_1: entry, elsewhere: entry });
+	} finally { runtime.cleanup(); }
+});
+
+test("a profile conflict cannot erase history when the user confirms a removal", async () => {
+	const runtime = liveRuntime(2, 1);
+	try {
+		await runtime.command("init");
+		const path = getGlobalUsagePath();
+		const original = saveUsageDelta(path, { skill_1: { count: 4, lastUsed: Date.now() } });
+		runtime.skills.pop();
+		runtime.ctx.ui.confirm = async () => {
+			writeFileSync(getProfilePaths(runtime.root).global, "{}");
+			return true;
+		};
+		await runtime.command("init");
+		assert.match(runtime.notices.at(-1)!, /profile changed concurrently/);
+		assert.deepEqual(loadUsageFile(path), original);
+	} finally { runtime.cleanup(); }
+});
+
+test("usage activity concurrent with removal is retained and unrelated history survives", async () => {
+	const runtime = liveRuntime(3, 1);
+	try {
+		await runtime.command("init");
+		const path = getGlobalUsagePath();
+		const entry = { count: 4, lastUsed: Date.now() };
+		saveUsageDelta(path, { skill_1: entry, skill_2: entry });
+		runtime.skills.splice(1);
+		runtime.ctx.ui.confirm = async () => {
+			saveUsageDelta(path, { skill_1: entry, another: entry });
+			return true;
+		};
+		await runtime.command("init");
+		assert.deepEqual(loadUsageFile(path), { skill_1: { ...entry, count: 8 }, another: entry });
+		assert.match(runtime.widgets.at(-1)![0]!, /usage -1/);
+	} finally { runtime.cleanup(); }
+});
+
+test("a partial catalog requires approval before any write or generation, even on mixed changes", async () => {
+	const runtime = liveRuntime(2, 2);
+	try {
+		await runtime.command("init");
+		const path = getProfilePaths(runtime.root).global;
+		const before = readStoredProfile(path);
+		const hidden = runtime.skills.pop()!;
+		assert.ok(existsSync(hidden.filePath));
+		runtime.skills[0]!.description = "Revised description";
+		let prompts = 0;
+		runtime.ctx.ui.confirm = async () => { prompts++; return false; };
+		await runtime.command("init");
+		assert.equal(prompts, 1);
+		assert.equal(runtime.calls(), 1);
+		assert.deepEqual(readStoredProfile(path), before);
+		assert.equal(runtime.widgets.at(-1), undefined);
+		await runtime.command("init --prune");
+		assert.equal(runtime.calls(), 2);
+		assert.match(runtime.widgets.at(-1)![0]!, /\+0 ~1 -1/);
+	} finally { runtime.cleanup(); }
+});
+
+test("RPC must explicitly opt in to profile removals, never to an empty catalog", async () => {
+	const rpc = liveRuntime(2, 1, { mode: "rpc" });
+	try {
+		await rpc.command("init");
+		const rpcPath = getProfilePaths(rpc.root).global;
+		const original = readStoredProfile(rpcPath);
+		rpc.skills.pop();
+		Object.defineProperty(rpc.ctx, "model", { value: undefined });
+		await rpc.command("init");
+		assert.match(rpc.notices.at(-1)!, /init --prune/);
+		assert.deepEqual(readStoredProfile(rpcPath), original);
+		await rpc.command("init --prune");
+		assert.deepEqual(Object.keys(readStoredProfile(rpcPath).hashes), ["skill_0"]);
+		const pruned = readStoredProfile(rpcPath);
+		rpc.skills.pop();
+		await rpc.command("init --prune");
+		assert.match(rpc.notices.at(-1)!, /no model-invocable skills/);
+		assert.deepEqual(readStoredProfile(rpcPath), pruned);
+		assert.equal(rpc.calls(), 1);
+	} finally { rpc.cleanup(); }
+});
+
+test("cancellation during the removal prompt cannot authorize a late write", async () => {
+	const runtime = liveRuntime(2, 1);
+	try {
+		await runtime.command("init");
+		const path = getProfilePaths(runtime.root).global;
+		const before = readStoredProfile(path);
+		runtime.skills.pop();
+		runtime.ctx.ui.confirm = async (_title, _message, options) => {
+			await runtime.command("cancel");
+			assert.equal(options?.signal?.aborted, true);
+			return true;
+		};
+		await runtime.command("init");
+		assert.deepEqual(readStoredProfile(path), before);
+		assert.equal(runtime.calls(), 1);
+		assert.equal(runtime.widgets.at(-1), undefined);
+		assert.match(runtime.notices.at(-1)!, /cancelled/);
+	} finally { runtime.cleanup(); }
+});
+
+test("changes involving project removals show counts and never clear scope without approval", async () => {
+	const runtime = liveRuntime(2, 1);
+	try {
+		runtime.skills[1]!.sourceInfo.scope = "project";
+		await runtime.command("init");
+		const paths = getProfilePaths(runtime.root);
+		const project = readStoredProfile(paths.project);
+		const global = readStoredProfile(paths.global);
+		const usage = saveUsageDelta(getGlobalUsagePath(), { skill_1: { count: 4, lastUsed: Date.now() } });
+		runtime.skills.pop();
+		runtime.ctx.ui.confirm = async () => false;
+		await runtime.command("init");
+		assert.deepEqual(readStoredProfile(paths.project), project);
+		assert.deepEqual(readStoredProfile(paths.global), global);
+		runtime.ctx.ui.confirm = async () => true;
+		await runtime.command("init");
+		assert.match(runtime.widgets.at(-1)![0]!, /\+0 ~0 -1/);
+		assert.deepEqual(readStoredProfile(paths.project).hashes, {});
+		assert.deepEqual(readStoredProfile(paths.global).hashes, global.hashes);
+		assert.deepEqual(loadUsageFile(getGlobalUsagePath()), usage);
+		assert.equal(runtime.calls(), 1);
+	} finally { runtime.cleanup(); }
+});
+
+test("files modified since session start require reload before generating metadata", async (t) => {
+	t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+	const runtime = liveRuntime(1, 1);
+	try {
+		await runtime.handlers.get("session_start")?.({}, runtime.ctx);
+		const later = new Date(Date.now() + 10_000);
+		utimesSync(runtime.skills[0]!.filePath, later, later);
+		t.mock.timers.tick(12_000);
+		await runtime.command("init --prune");
+		assert.match(runtime.notices.at(-1)!, /\/reload/);
+		assert.equal(runtime.calls(), 0);
+		assert.equal(existsSync(getProfilePaths(runtime.root).global), false);
 	} finally { runtime.cleanup(); }
 });
 

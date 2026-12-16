@@ -101,14 +101,31 @@ test("a long init leaves only a brief one-line result which clears exactly once"
 			assert.ok(lines === undefined || Array.isArray(lines));
 			widgets.push(lines);
 		},
-	}, 451, 0);
-	assert.deepEqual(widgets, [["skill-optimizer · 451 skills ready · 5m 07s"]]);
+	}, { total: 451, added: 2, updated: 3, removed: 1, scopeRepair: false }, 0);
+	assert.deepEqual(widgets, [["skill-optimizer · 451 skills ready · +2 ~3 -1 · 5m 07s"]]);
 	context.mock.timers.tick(2_999);
 	assert.equal(widgets.length, 1);
 	context.mock.timers.tick(1);
 	dismiss();
 	assert.equal(widgets.length, 2);
 	assert.equal(widgets.at(-1), undefined);
+});
+
+test("init success distinguishes unchanged results and scope repair", (context) => {
+	context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+	const widgets: (string[] | undefined)[] = [];
+	const ui = {
+		setWidget(_key: string, lines: unknown) {
+			assert.ok(lines === undefined || Array.isArray(lines));
+			widgets.push(lines);
+		},
+	};
+	showInitSuccess(ui, { total: 4, added: 0, updated: 0, removed: 0, scopeRepair: false }, 0);
+	assert.deepEqual(widgets.at(-1), ["skill-optimizer · 4 skills ready · already current"]);
+	showInitSuccess(ui, { total: 4, added: 0, updated: 0, removed: 0, scopeRepair: true }, 0);
+	assert.deepEqual(widgets.at(-1), ["skill-optimizer · 4 skills ready · scope repaired"]);
+	showInitSuccess(ui, { total: 4, added: 0, updated: 0, removed: 1, scopeRepair: true }, 0);
+	assert.deepEqual(widgets.at(-1), ["skill-optimizer · 4 skills ready · +0 ~0 -1"]);
 });
 
 test("a retry resets the quiet indicator and the previous stream phase", (context) => {

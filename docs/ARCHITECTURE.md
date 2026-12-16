@@ -66,6 +66,15 @@ The `last catalog` field in `/skill-optimizer status` reports the latest request
 
 ## Explicit initialization and recovery
 
+Status and init share a change plan against Pi's trusted, model-invocable skills.
+Only these explicit commands check registered file metadata for stale discovery;
+they never scan additional roots. A filtered catalog is indistinguishable from
+deletion, so removing stored hashes or cards requires TUI confirmation or
+explicit `init --prune` before any writes or generation. Empty catalogs stop.
+For global retirements only, compare the pre-confirmation usage entries with
+the latest locked file after the first profile checkpoint. Keep pending or
+concurrently changed entries and never sweep usage just because a name is absent.
+
 `/skill-optimizer init` uses the selected Pi model to generate profile metadata.
 The initial groups contain at most 20 skills and 32 KiB of serialized skill-input
 JSON. Complete descriptions are preserved, including a single oversized skill.

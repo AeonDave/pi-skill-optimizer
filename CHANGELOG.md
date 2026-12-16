@@ -2,6 +2,12 @@
 
 All notable changes are documented here.
 
+## Unreleased
+
+- Preview init changes in status and show added, updated and removed counts on success. Warn when loaded files have disappeared or changed since session start; run `/reload` before init.
+- Ask before pruning saved metadata for missing skills. RPC and headless runs with removals now require `/skill-optimizer init --prune`. Removal-only runs no longer require a model.
+- Show usage outside the loaded catalog separately. Confirmed global removals also clear matching usage records without sweeping unrelated project history.
+
 ## 3.2.6 - 2026-12-12
 
 - Keep init progress to two lines above the editor. A single success message clears after three seconds. Failed, incomplete and cancelled runs clear the widget and leave one notification.
