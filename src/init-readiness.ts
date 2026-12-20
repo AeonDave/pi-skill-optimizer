@@ -59,9 +59,7 @@ function hasCurrentCatalogCards(scope: InitReadinessScope): boolean {
 		if (!Object.prototype.hasOwnProperty.call(cards, skill.name)) return false;
 		if (cards[skill.name].sourceHash !== hashSkill(skill.name, skill.description)) return false;
 	}
-	return currentNames.size === scope.skills.length
-		&& Object.keys(cards).length === currentNames.size
-		&& Object.keys(cards).every((name) => currentNames.has(name));
+	return currentNames.size === scope.skills.length;
 }
 
 export function buildInitCatalogKey(input: InitReadinessInput): string {
@@ -106,7 +104,9 @@ export function buildInitReadiness(input: InitReadinessInput, catalogKey = build
 			continue;
 		}
 		const diff = diffSkills(scope.skills, scope.stored.hashes);
-		if (diff.changed.length > 0 || diff.removed.length > 0) {
+		// Only visible owners require setup. Status separately previews potential
+		// removals, which may just be filtered or shadowed by a local skill.
+		if (diff.changed.length > 0) {
 			return { status: "incomplete", skillCount, catalogKey };
 		}
 		if (input.initVersion >= CATALOG_CARDS_INIT_VERSION && !hasCurrentCatalogCards(scope)) {

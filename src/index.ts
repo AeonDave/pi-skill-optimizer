@@ -76,9 +76,9 @@ import {
 	pruneProfileNames,
 	type SkillOptimizerProfile,
 } from "./profile.ts";
-import { sliceOutputLines } from "./output-recovery.ts";
+import { sliceOutputPage } from "./output-recovery.ts";
 import { createSkillRegistry, type SkillRegistry } from "./skill-loader.ts";
-import { auditSkillDescriptions, createSkillExclusionMatcher, rankSkillNames } from "./skills.ts";
+import { auditSkillDescriptions, createSkillExclusionMatcher, rankSkillQuery } from "./skills.ts";
 import { registerSearchToolRenderers } from "./ui/search-renderers.ts";
 import {
 	addExtractionTelemetry,
@@ -340,6 +340,7 @@ const RETRIEVE_OUTPUT_PARAMS = Type.Object({
 	id: Type.String({ description: "Opaque sko: or htr: handle" }),
 	startLine: Type.Optional(Type.Integer({ minimum: 1 })),
 	lineCount: Type.Optional(Type.Integer({ minimum: 1, maximum: 1_000 })),
+	startChar: Type.Optional(Type.Integer({ minimum: 0, description: "Continuation offset in the same line window." })),
 });
 
 export default function skillOptimizer(pi: ExtensionAPI) {
@@ -596,7 +597,7 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 			// The notice is useful even when session metadata cannot be persisted.
 		}
 		try {
-			ctx.ui.notify(floorEstimate > INIT_NOTICE_FLOOR_CHARS
+			ctx.ui.notify(!state.profile.catalog && floorEstimate > INIT_NOTICE_FLOOR_CHARS
 				? `Optional setup: run \`/skill-optimizer init\` — the ${skills.length}-name skill index is at least ~${floorEstimate} chars in every request; init replaces it with a ~3k-char tag directory (one-time model cost).`
 				: INIT_NOTICE, "info");
 		} catch {
@@ -834,12 +835,12 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 			if (params.action === "search") {
 				if (state.profile.catalog || params.tags !== undefined || !params.query?.trim()) {
 					// The model picks topics. Text only ranks their cards and rescues direct matches elsewhere.
-					const orderedNames = params.query?.trim()
-						? rankSkillNames(registry.skills, params.query, searchOptions(state))
+					const ranking = params.query?.trim()
+						? rankSkillQuery(registry.skills, params.query, searchOptions(state))
 						: undefined;
 					const page = getCatalogBrowser(state, registry).browse({
 						tags: params.tags, match: params.match, query: params.query,
-						cursor: params.cursor, pageSize: params.pageSize, orderedNames,
+						cursor: params.cursor, pageSize: params.pageSize, ...ranking,
 					});
 					return { content: [{ type: "text", text: JSON.stringify(page) }], details: { action: "search", total: page.total } };
 				}
@@ -912,15 +913,20 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 			if (archived === undefined) {
 				throw new Error(`Unknown or expired output handle: ${params.id}`);
 			}
-			const recovered = sliceOutputLines(archived, params.startLine, params.lineCount);
+			const recovered = sliceOutputPage(archived, params.startLine, params.lineCount, params.startChar);
+			const content = [{ type: "text" as const, text: recovered.text }];
+			if (recovered.nextChar !== undefined) {
+				content.push({ type: "text", text: `[More in this line window: repeat retrieve_output with the same arguments and startChar=${recovered.nextChar}]` });
+			}
 			return {
-				content: [{ type: "text", text: recovered.text }],
+				content,
 				details: {
 					id: params.id,
 					found: true,
 					startLine: recovered.startLine,
 					lineCount: recovered.lineCount,
 					totalLines: recovered.totalLines,
+					...(recovered.nextChar !== undefined ? { nextChar: recovered.nextChar } : {}),
 				},
 			};
 		},
@@ -951,7 +957,7 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 	};
 
 	/** Only a fully committed init gets a success receipt. */
-	const initProfile = async (ctx: ExtensionCommandContext, operation: InitOperation, prune: boolean): Promise<InitSuccess | undefined> => {
+	const initProfile = async (ctx: ExtensionCommandContext, operation: InitOperation, mode: "init" | "init --keep" | "init --prune"): Promise<InitSuccess | undefined> => {
 		const signal = operation.controller.signal;
 		const projectDir = trustedProjectDir(ctx);
 		const checkScope = (): void => {
@@ -993,8 +999,8 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		let projectRevision = projectStored?.revision ?? null;
 		const {
 			baseProfile, storedHashes, hashes, sourceChanges, forceFull, targetSkills, changed, removed, projectNames,
-			scopeRepair, summary,
-		} = planInitProfile(skills, paths, stored, projectStored, INIT_VERSION);
+			scopeRepair, summary, retainedGlobal, retainedProject,
+		} = planInitProfile(skills, paths, stored, projectStored, INIT_VERSION, mode === "init --keep");
 		if (!changed.length && !removed.length && !scopeRepair) {
 			reportInitProgress(ctx, `skill-optimizer: init done: profile already current (${skills.length} skills)`);
 			return summary;
@@ -1025,10 +1031,10 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		}
 
 		// Absence from a filtered Pi session is not proof of deletion. Ask before any checkpoint or model call.
-		if (removed.length && !prune) {
+		if (removed.length && mode !== "init --prune") {
 			const historyCount = Object.keys(retiredUsage).length;
-			const history = historyCount ? ` This also removes matching global usage history (${historyCount}).` : "";
-			const message = `${removed.length} missing from Pi's loaded catalog: ${removalPreview(removed)}.${history} If filtered, stop and reopen Pi with all skills enabled.`;
+			const history = historyCount ? ` This also removes shared usage history for these names across workspaces (${historyCount}).` : "";
+			const message = `${removed.length} missing from Pi's loaded catalog: ${removalPreview(removed)}.${history} If filtered, cancel and use /skill-optimizer init --keep.`;
 			if (ctx.mode !== "tui" || !ctx.hasUI) {
 				reportInitProgress(ctx, `skill-optimizer: init stopped. ${message} To confirm removal, run /skill-optimizer init --prune.`, "warning");
 				return;
@@ -1073,8 +1079,8 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 				paths,
 				profile,
 				hashes: computeFinalHashes(hashes, pending, storedHashes),
-				skillCount: skills.length,
-				projectNames,
+				skillCount: mode === "init --keep" ? Object.keys(hashes).length : skills.length,
+				projectNames, retainedGlobal, retainedProject,
 				globalRevision,
 				projectRevision,
 				projectExists: !!projectStored?.exists,
@@ -1607,7 +1613,7 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		description: "AUTO optimizer status; subcommands: init, cancel, audit",
 		handler: async (args, ctx) => {
 			getRuntimeConfig(ctx, true);
-			const command = args.trim().toLowerCase();
+			const command = args.trim().toLowerCase().replace(/\s+/gu, " ");
 			if (command === "cancel") {
 				if (!activeInit) ctx.ui.notify("skill-optimizer: no init is running", "info");
 				else {
@@ -1616,7 +1622,11 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 				}
 				return;
 			}
-			if (command === "init" || command === "init --prune") {
+			if (command === "init" || command.startsWith("init ")) {
+				if (command !== "init" && command !== "init --keep" && command !== "init --prune") {
+					reportInitProgress(ctx, "Usage: /skill-optimizer init [--keep | --prune]", "warning");
+					return;
+				}
 				if (activeInit) {
 					ctx.ui.notify("skill-optimizer: init already running; use /skill-optimizer cancel to stop it", "warning");
 					return;
@@ -1630,7 +1640,7 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 				if (parentSignal?.aborted) operation.controller.abort();
 				let ready: InitSuccess | undefined;
 				try {
-					ready = await initProfile(ctx, operation, command === "init --prune");
+					ready = await initProfile(ctx, operation, command);
 				} finally {
 					parentSignal?.removeEventListener("abort", abortFromParent);
 					if (activeInit === operation) {
@@ -1695,7 +1705,7 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 				`  init readiness: ${unavailable ?? initReadinessSummary(readiness)}`,
 				...(plan ? [
 					`  init changes:   +${plan.summary.added} ~${plan.summary.updated} -${plan.removed.length}${plan.scopeRepair ? " (scope repair)" : ""}`,
-					...(plan.removed.length ? [`  missing in Pi:  ${removalPreview(plan.removed)} (confirm before pruning)`] : []),
+					...(plan.removed.length ? [`  missing in Pi:  ${removalPreview(plan.removed)} (init --keep preserves these)`] : []),
 				] : []),
 				`  profile:        ${profileSummary(state.profile)}`,
 				`  critical:       ${state.profile.critical.join(", ") || "none"}`,

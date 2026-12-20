@@ -51,12 +51,12 @@ An explicit free-text
 cards first in the ranker's order, then the bucket's remaining cards in canonical
 order, and only then cards from outside the bucket that the ranker matched, as an
 explicit lexical rescue. Promotion is bounded: an outsider inside the ranker's
-overall top 3 moves into that head at its rank position and is marked
+overall top 3 and within the supported prefix moves into that head at its rank position and is marked
 `rescue: true`, at most three are promoted, and every later outsider stays
 behind the complete bucket. The bucket keeps its priority and membership, facets
 and counts stay bucket-only, and cursors still page the complete result. A tag
 choice keeps the whole topic available even when query and description share
-no vocabulary. Without tags, a query uses local BM25F ranking over original
+no vocabulary. A query page marked `browseOnly` lists alternatives, not a confident match. Without tags, a query uses local BM25F ranking over original
 descriptions. Only direct matches qualify for lexical rescue. An activity shared
 with a supporting skill is insufficient. Catalog pagination itself never
 matches text: `orderedNames` is the single lexical source, so a query whose
@@ -75,8 +75,16 @@ fewer entries than requested. The response is a compact record — `total`,
 `fingerprint`, because the cursor already binds both. `facets` ship with the
 first page only, and `nextCursor` is a short `{o,s}` token whose signature
 covers version, catalog fingerprint, filter hash and offset. Tag and empty
-browses page at the 50-card cap; query-only lexical search keeps 10. A first
-page may also carry `rest`, the names of every candidate not shown, when the
+browses page at the 50-card cap; query-only lexical search has a default cap of 10.
+By default, the first text-search page stops at the supported prefix rather
+than filling its budget. If that prefix only contains promoted outsiders, show
+one card from the requested topic too. With weak or absent textual evidence,
+a selected topic remains browsable: show all summaries if they fit. For a larger
+topic without a rescue tail, try three summaries plus all names; otherwise
+page the topic before outsiders.
+A weak text-only search previews up to three candidates. A cursor or explicit
+page size requests alternatives, not automatic selection. A browse page may
+also carry `rest`, the names of every candidate not shown, when the
 complete list fits the same 3,000-character cap beside at least three full
 cards — so a typical bucket (up to 73 cards) is answerable from one response,
 and a larger bucket still paginates through its cursor. Browsing is an optional
@@ -97,8 +105,11 @@ The compact index works as follows.
    field-weighted BM25F. Compact display text is not the only searchable text.
 3. Add token-bounded name/example matches and bounded name/alias typo candidates.
 4. For short queries, combine the rankings with weighted reciprocal-rank fusion
-   (RRF). For longer tasks, keep the magnitude of the BM25F score and add bounded
-   evidence for matching names, typos and usage. Usage alone never qualifies a candidate.
+   (RRF). For longer tasks, keep the magnitude of the BM25F score. Add
+   `IDF² / sqrt(source token count)` once per distinct literal term matched
+   in the name or description. This favors a concise specialist over a broad
+   description that happens to contain many task words. Aliases and generated
+   examples do not receive that bonus. Name, typo and usage bonuses are bounded. Usage alone never qualifies a candidate.
 5. Apply negative hints and a small cluster-diversity adjustment, then select
    within adaptive count and character budgets. Explicitly protected skills have
    their own guarantee; they can exceed ordinary prefetch budgets.
@@ -120,10 +131,28 @@ points. A word like “report” can otherwise outweigh several specific matches
 in a specialist's description. The threshold is a heuristic. Confidence and
 scores compare candidates within one search and are not calibrated probabilities.
 
-For these longer tasks, if at least 60% of the distinct terms occur in the
-catalog or its aliases, automatic prefetch uses the configured minimum count.
-Otherwise near ties can add several weak matches to every prompt. The count
-does not limit explicit search. See the [relevance and size measurements](../BENCHMARK.md#retrieval-on-public-skill-descriptions).
+For longer tasks with at least 60% lexical coverage, or high confidence,
+`prefetchMin` is a compact ceiling, not a minimum to fill. Otherwise
+`prefetchTarget` bounds the candidate window. Low confidence and near ties
+never expand it. Size misses can fall back to another supported candidate.
+
+A literal name lookup needs no neighbors. Short queries favor corroborated
+matches over a single incidental term boosted by previous use. Exact names,
+whole profile phrases, distinctive identifiers and short alias/typo recovery
+are supported; ordinary matches need two different source terms. In a long
+request, a second task explicitly matching a sibling's suffix (e.g. `atlas-audit`
+after `atlas-deploy`) can use a shared family prefix as corroboration.
+A shared prefix alone is insufficient. Alias
+expansions and partial profile examples can rank candidates but do not count
+as independent source terms. Ordinary secondary suggestions need at least
+60% of the leader's lexical score and half their terms must be new on short
+queries. Longer tasks can cover several needs, so the corresponding thresholds
+are 40% and one third. When the query explicitly names a recognized programming
+stack, a skill named for another stack gets demoted unless the source also
+matches a requested stack. JavaScript and TypeScript share tooling and do not
+exclude one another. This is a narrow hint, not a language classifier:
+explicit lookup and pagination still work. These are conservative heuristics, not semantic guarantees. All
+direct candidates are still available through paginated search. See the [relevance and size measurements](../BENCHMARK.md#retrieval-on-public-skill-descriptions).
 
 The stable all-name index is separate from this ranking. A miss in prefetch does
 not remove a skill from the library or its exact resolver. In directory mode

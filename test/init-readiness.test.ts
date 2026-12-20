@@ -135,6 +135,15 @@ test("version 6 generated readiness accepts complete current catalog cards and h
 	assert.equal(readiness.status, "current");
 });
 
+test("extra retained owners do not cause repeated setup prompts for a complete visible catalog", () => {
+	const profile = catalogProfile();
+	profile.catalog!.cards.hidden = { ...profile.catalog!.cards.typescript };
+	const stored = storedProfile({ profile, initVersion: catalogInitVersion, hashes: { typescript: skillHash, hidden: "hidden" } });
+	assert.equal(buildInitReadiness({
+		scopeKey: "filtered", initVersion: catalogInitVersion, global: { stored, skills: [skill] },
+	}).status, "current");
+});
+
 test("an unversioned catalog-only profile is manual rather than empty", () => {
 	const readiness = buildInitReadiness({
 		scopeKey: "global::project",

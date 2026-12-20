@@ -81,6 +81,20 @@ for (const variant of variants) {
 	console.log(`${variant} | ${(100 * recall1 / cases.length).toFixed(1)}% | ${(100 * recall5 / cases.length).toFixed(1)}% | ${(reciprocalRank / cases.length).toFixed(3)} | ${falsePositives}/${negatives.length}`);
 }
 
+// Ranking and injection are separate outcomes: a correct first hit does not excuse a noisy tail.
+const selection = cases.map(({ query, relevant }) => {
+	const plan = planSkillPrefetch(catalog, query, { minTopK: 3, targetTopK: 5, maxTopK: 8, fuzzyCandidateLimit: 8 });
+	return { relevant, selected: plan.selectedNames };
+});
+const hits = selection.reduce((sum, { selected, relevant }) => sum + selected.filter(name => relevant.includes(name)).length, 0);
+const suggested = selection.reduce((sum, { selected }) => sum + selected.length, 0);
+const nearMisses = ["Write a birthday greeting for my neighbor", "Plan an autumn hike and review the menu", "Translate a recipe into serving sizes for six"];
+const falseActivations = nearMisses.filter(query => planSkillPrefetch(catalog, query).selected.length > 0);
+console.log(`Automatic suggestions | expected ${hits}/${cases.length} | extra ${suggested - hits} | incidental activations ${falseActivations.length}/${nearMisses.length}`);
+assert.equal(hits, cases.length);
+assert.equal(suggested, hits);
+assert.deepEqual(falseActivations, []);
+
 // Regression gate independent of the fixture's quality averages.
 const misleading = rank("digital photography", "AUTO").find((entry) => entry.skill.name === "git");
 assert.equal(misleading?.exactScore ?? 0, 0, "git must not be an exact name match inside digital");

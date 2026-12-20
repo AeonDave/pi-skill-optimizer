@@ -14,7 +14,7 @@ pi install npm:@aeondave/pi-skill-optimizer
 | Need | Command |
 | --- | --- |
 | Install only in this project | `pi install -l npm:@aeondave/pi-skill-optimizer` |
-| Pin version 3.2.6 | `pi install npm:@aeondave/pi-skill-optimizer@3.2.6` |
+| Pin version 3.3.0 | `pi install npm:@aeondave/pi-skill-optimizer@3.3.0` |
 | Update an unpinned install | `pi update npm:@aeondave/pi-skill-optimizer` |
 
 Restart Pi after installing or updating, then run `/skill-optimizer` to inspect
@@ -68,6 +68,8 @@ Pi's `defaultTools` setting can enable the built-in `tool_search`. Pi's MCP exte
 | --- | --- |
 | `/skill-optimizer` | Show setup readiness, AUTO state, catalog budget, critical skills, usage prior, tool activation, provider telemetry, and savings |
 | `/skill-optimizer init` | Generate or incrementally update routing hints, activation metadata, and semantic catalog cards |
+| `/skill-optimizer init --keep` | Update visible skills without pruning names hidden in this session |
+| `/skill-optimizer init --prune` | Explicitly approve missing-name removals, including matching shared usage |
 | `/skill-optimizer cancel` | Cancel this session's running init and retain completed checkpoints |
 | `/skill-optimizer audit` | Report description issues without editing source skills |
 
@@ -88,9 +90,9 @@ Global configuration lives at `~/.pi/agent/skill-optimizer/config.json`. In a wo
 | --- | ---: | --- |
 | `catalogBudgetChars` | `8000` | Soft request-global budget for compact-index intents; generated tag directories are capped at `min(4000, this value)` characters per catalog |
 | `intentMaxChars` | `96` | Maximum rendered intent length |
-| `prefetchTarget` | `5` | Ordinary prefetch target in no-card mode |
-| `prefetchMin` | `3` | No-card target for confident matches and [longer tasks with good lexical coverage](RANKING.md#discovery-has-two-profile-modes) |
-| `prefetchMax` | `8` | Maximum adaptive prefetch count in no-card mode |
+| `prefetchTarget` | `5` | Ordinary candidate ceiling in no-card mode; never a quota |
+| `prefetchMin` | `3` | Compact ceiling (not a guaranteed count) for confident matches and [longer tasks with good lexical coverage](RANKING.md#discovery-has-two-profile-modes) |
+| `prefetchMax` | `8` | Upper bound on configured no-card prefetch counts |
 | `prefetchBudgetChars` | `6000` | No-card overlay budget for verbatim names and descriptions, not full skill instructions |
 | `fuzzyCandidateLimit` | `8` | Bound for name and alias typo recovery |
 | `alwaysSkills` | `[]` | Stable name hints in catalog mode; protected routing/prefetch choices in no-card mode |
@@ -156,7 +158,7 @@ Storage must support same-directory hard links (as on ordinary NTFS, APFS and
 ext4 volumes); unsupported filesystems fail the write rather than weakening
 locking. Network and unusual filesystems are not qualified by the local tests.
 
-Recovery preserves original LF, CRLF, CR and mixed line endings, including the selected lines' terminators. Adjacent pages concatenate to the original text; asking past the end returns an empty page. Invalid Unicode strings containing unpaired UTF-16 surrogates are left unreduced rather than archived with replacement characters.
+Recovery preserves original LF, CRLF, CR and mixed line endings, including the selected lines' terminators. A `retrieve_output` fragment contains up to 32 KiB of original UTF-8 text. For an oversized line window, the second text block gives a `startChar` continuation (zero-based UTF-16 offset, also in `details.nextChar`). Repeat the same ID, start line and line count with that offset, concatenating **only the first text block** of each fragment until there is no continuation. Adjacent pages concatenate to the original text; asking past the end returns an empty page. Invalid Unicode strings containing unpaired UTF-16 surrogates are left unreduced rather than archived with replacement characters.
 
 Nested codemode results retain their exact content and contribute zero output
 savings. For top-level results AUTO preserves Pi's structured result when it
@@ -180,9 +182,9 @@ new duplicates stay verbatim and earlier handles still resolve.
 
 Pi discovers skills at startup and on `/reload`. After changing skill files, run `/reload`, then `/skill-optimizer` to preview the next init. The status shows additions (`+`), updates or card repairs (`~`), and missing names (`-`). Status and init check registered files for missing paths and modification times newer than session start. If stale, reload before continuing. These checks cannot see newly added files or reliably detect edits with preserved timestamps. Only a name or description change affects the source hash.
 
-A missing skill may be hidden by filters. Before removing saved metadata, the TUI asks for confirmation with a short preview. Declining stops the whole run before any profile write or model call. RPC and headless clients must explicitly use `/skill-optimizer init --prune` to accept removals. This also skips the TUI confirmation. Use it only with a complete catalog. An empty catalog never clears a profile. No command deletes skill files. Removal-only runs need no model.
+A missing skill may be hidden by filters. In a filtered session, run `/skill-optimizer init --keep` to update visible skills while keeping absent names, cards, and usage. A manual project hint is not a request to regenerate current global cards. A version migration targets the owners in that scope. A project skill that shadows a different global source keeps the global card intact. Readiness describes the visible catalog; status lists missing names separately. Before removing saved metadata, the TUI asks for confirmation with a short preview. Declining stops the whole run before any profile write or model call. RPC and headless clients must explicitly use `/skill-optimizer init --prune` to accept removals, or `init --keep` to proceed without removing anything. This also skips the TUI confirmation. Use it only with a complete catalog. An empty catalog never clears a profile. No command deletes skill files. Removal-only runs need no model.
 
-Status reports how many usage records are outside Pi's registered catalog. That number alone never triggers deletion: history is shared by all projects. Confirming removals (including via `init --prune`) also removes matching usage entries for retired global hashes after the profile is saved. The receipt shows `usage -N` when entries were removed. Project-only names, skills still registered but disabled for model invocation, unrelated history and entries updated during confirmation are retained. The profile and history are separate atomic writes; a history write failure leaves the profile committed and reports a warning.
+Status reports how many usage records are outside Pi's registered catalog. That number alone never triggers deletion: history is shared by all projects. Confirming removals (including via `init --prune`) also removes matching usage entries for retired global hashes after the profile is saved. The receipt shows `usage -N` when entries were removed. History is keyed by name, so a same-named skill in another workspace shares that record. Project-only names, skills still registered but disabled for model invocation, unrelated history and entries updated during confirmation are retained. The profile and history are separate atomic writes; a history write failure leaves the profile committed and reports a warning.
 
 On success a single line shows the ready skill count and change counts, `already current`, or `scope repaired` for three seconds and disappears. Errors, incomplete runs and cancellation leave a notification and clear the widget immediately. RPC clients still receive explicit start and completion notifications for a generation run.
 
@@ -245,7 +247,9 @@ so a raw catalog browse (non-empty `query`, no `orderedNames`) returns the
 **complete catalog in canonical order**. That full-browse contract is
 deliberate: without a supplied ranking the browser can neither narrow the
 catalog nor invent a rank. The wired `skill_search` path always supplies that
-BM25F order, so it still abstains on no signal.
+BM25F order, so it still abstains on no signal. Default first pages favor
+supported matches over filler. A `browseOnly` flag on a query page means that no strong textual match leads the list; compare alternatives by meaning or load nothing. Use `nextCursor` for alternatives, specify
+`pageSize` for broader results, or omit the query to browse a topic.
 If a persona or host policy withholds `skill_search`, the optimizer preserves
 Pi's native skill catalog instead of force-enabling its tool.
 

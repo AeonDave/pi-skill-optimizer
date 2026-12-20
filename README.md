@@ -41,13 +41,13 @@ In a benchmark with **about 400 simulated skills**, one model answered all six t
 
 Topic cards used **52% fewer input tokens than the compact index** and took four extra requests. Small libraries have less to gain. With one installed skill, the optimizer added 1.9 kB to the first Pi request. [Complete request measurements on Pi 1.10](BENCHMARK.md#complete-first-request-on-pi-1100)
 
-In a [public retrieval test](BENCHMARK.md#retrieval-on-public-skill-descriptions) with 5,648 skill descriptions, the first result matched an expected skill on **64%** of held-out tasks, up from 23% in 3.2.4. Tasks that need several skills are harder. Use a second, more specific search if a step is missing.
+In a [public retrieval test](BENCHMARK.md#retrieval-on-public-skill-descriptions) with 5,648 skill descriptions, the first result matched an expected skill on **67.4%** of evaluation tasks, up from 23% in 3.2.4. Tasks that need several skills are harder. Use a second, more specific search if a step is missing.
 
 See also [long-session timings](BENCHMARK.md#cost-of-unchanged-history) and [duplicate-description audit performance](BENCHMARK.md#duplicate-description-audit-speed).
 
 ## Give Pi a map of your library
 
-**No setup is required.** Pi starts with a compact index of eligible skill names, searches their descriptions locally and can load a skill by exact name. For large libraries or tasks in several languages, you can also prepare topic cards.
+**No setup is required.** Pi starts with a compact index of eligible skill names, searches their descriptions locally and can load a skill by exact name. Suggestions can be empty. A focused search returns the strongest matches first; use the cursor to see alternatives. For large libraries or tasks in several languages, you can also prepare topic cards.
 
 ```text
 /skill-optimizer init
@@ -61,7 +61,7 @@ Init saves each completed batch. To pause setup, run the following command.
 /skill-optimizer cancel
 ```
 
-After adding, editing or removing skill files, run `/reload` first. Use `/skill-optimizer` to preview changes, then `/skill-optimizer init` to apply them. The result shows added, updated and removed counts (for example, `+2 ~3 -1`) or `already current`. Confirm removals only if Pi has loaded the full library: a filtered session can hide installed skills. [Removal safeguards and RPC](docs/CONFIGURATION.md#routing-profile-initialization)
+After adding, editing or removing skill files, run `/reload` first. Use `/skill-optimizer` to preview changes, then `/skill-optimizer init` to apply them. The result shows added, updated and removed counts (for example, `+2 ~3 -1`) or `already current`. Confirm removals only if Pi has loaded the full library. In a filtered session, use `/skill-optimizer init --keep` to update visible skills without removing hidden ones. [Removal safeguards and RPC](docs/CONFIGURATION.md#routing-profile-initialization)
 
 Run init again to finish missing work or refresh changed skills. Skills without a current card remain available under `unclassified`. If two skills sound alike, include the condition that distinguishes them in their descriptions.
 

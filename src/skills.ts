@@ -67,6 +67,8 @@ export interface SkillPrefetchPlan {
 	query: string;
 	fingerprint: string;
 	hasSignal: boolean;
+	/** Supported prefix of the full ranking, independent of protected names and render budgets. */
+	focusCount: number;
 	confidence: number;
 	selected: Skill[];
 	selectedNames: string[];
@@ -139,6 +141,17 @@ const XML_SKILL_RE = /<skill\b[^>]*>([\s\S]*?)<\/skill>/gi;
 const INDEX_RE = /<skill_index\b[^>]*>([\s\S]*?)<\/skill_index>/gi;
 const STABLE_CATALOG_CACHE_MAX = 8;
 const SUFFICIENT_LEXICAL_COVERAGE = 0.6;
+// Only explicit, unambiguous technology names constrain a candidate named for
+// another stack. Never infer the runtime from prose words like "go" or "run".
+const STACK_TERMS = new Set(["typescript", "javascript", "python", "kotlin", "rust", "golang", "java", "ruby", "scala", "swift", "php", "c++", "c#"]);
+
+function conflictsWithStack(stack: string | undefined, requested: readonly string[], matched: readonly string[] = []): boolean {
+	if (!stack || !requested.length || requested.includes(stack)) return false;
+	if (stack === "javascript" && requested.includes("typescript")) return false;
+	if (stack === "typescript" && requested.includes("javascript")) return false;
+	return !requested.some(term => matched.includes(term));
+}
+
 const FIELD_NAMES = ["name", "intent", "description", "queries"] as const;
 type FieldName = typeof FIELD_NAMES[number];
 
@@ -213,8 +226,8 @@ function unique<T>(values: Iterable<T>): T[] {
 /** Preserve every identifier component for exact matching, including C in c-testing and 2 in build-2. */
 function normalizedTokens(text: string): string[] {
 	const normalized = decodeXml(text)
-		// Treat GitHub as a single camel-case component, without manufacturing word boundaries.
-		.replace(/([Gg])(?:itHub|ITHUB)/g, "$1ithub")
+		// Keep product names intact inside camel-case identifiers.
+		.replace(/GitHub|TypeScript|JavaScript/gi, word => word[0] + word.slice(1).toLowerCase())
 		.replace(/([\p{Ll}\d])([\p{Lu}])/gu, "$1 $2")
 		.normalize("NFKD")
 		.replace(/[\u0300-\u036f]/g, "")
@@ -341,7 +354,7 @@ function renderStableBlock(skills: readonly Skill[], intentLimits: readonly numb
 	return [
 		"<available_skills>",
 		AUTO_MARKER,
-		"<skill_resolver>Load full instructions for any listed name with skill_search.</skill_resolver>",
+		"<skill_resolver>For each need, load relevant names via skill_search.</skill_resolver>",
 		'<skill_index format="tsv" columns="name,intent">',
 		rows,
 		"</skill_index>",
@@ -571,6 +584,9 @@ interface TermDocument {
 	namePhraseTokens: string[];
 	namePhrase: string;
 	profileQueryPhrases: string[];
+	profileOnly?: Set<string>;
+	sourceNorm: number;
+	stack?: string;
 	name: string;
 	nameSuffix: string | undefined;
 	aliasLabels: string[];
@@ -621,15 +637,20 @@ function analyzeCatalog(skills: readonly Skill[], profile: SkillOptimizerProfile
 		const namePhraseTokens = normalizedTokens(skill.name);
 		const profileQueries = ownRecordValue(profile.queries, skill.name) ?? [];
 		const name = namePhraseTokens.filter(isLexicalToken);
-		fields.push({
-			name,
-			intent: tokenize(routingIntent(skill.description)),
-			description: tokenize(skill.description),
-			queries: profileQueries.flatMap(tokenize),
-		});
+		const description = tokenize(skill.description);
+		const queries = profileQueries.flatMap(tokenize);
+		const profileOnly = queries.length ? new Set(queries) : undefined;
+		if (profileOnly) {
+			for (const token of name) profileOnly.delete(token);
+			for (const token of description) profileOnly.delete(token);
+		}
+		fields.push({ name, intent: tokenize(routingIntent(skill.description)), description, queries });
 		return {
 			hasLexicalName: name.length > 0,
 			namePhraseTokens,
+			profileOnly,
+			sourceNorm: 1 / Math.sqrt(Math.max(1, name.length + description.length)),
+			stack: name.find(term => STACK_TERMS.has(term)),
 			namePhrase: namePhraseTokens.join(" "),
 			profileQueryPhrases: profileQueries.map(queryTokens).filter((tokens) => tokens.some(isLexicalToken)).map((tokens) => tokens.join(" ")),
 			name: skill.name,
@@ -845,6 +866,7 @@ function emptyPlan(query: string): SkillPrefetchPlan {
 		query,
 		fingerprint: catalogFingerprint([]),
 		hasSignal: false,
+		focusCount: 0,
 		confidence: 0,
 		selected: [],
 		selectedNames: [],
@@ -877,13 +899,28 @@ function rankMatches(
 		analysis.postings.has(term) || (analysis.aliases.get(term)?.length ?? 0) > 0
 	).length;
 	const coverage = rawTerms.length > 0 ? termMatches / rawTerms.length : 0;
+	const prose = rawTerms.length > 6;
 	const lexical = available.map(() => 0);
+	// Evidence is counted once per original term. Expanding one alias into several
+	// postings can improve ranking but cannot manufacture corroboration.
+	const evidence: (string[] | undefined)[] = new Array(available.length);
 	for (const term of expandedTerms) {
-		for (const { index, score } of analysis.postings.get(term) ?? []) lexical[index] += score;
+		const literal = queryTerms.has(term);
+		const postings = analysis.postings.get(term);
+		if (!postings) continue;
+		// In long tasks, reward distinctive source terms concentrated in a focused
+		// description. Reuse BM25's document frequency; no second index or pass.
+		const rarity = prose ? Math.log((available.length + 1) / (postings.length + 0.5)) ** 2 : 0;
+		for (const { index, score } of postings) {
+			lexical[index] += score;
+			const doc = analysis.documents[index];
+			if (!literal || doc.profileOnly?.has(term)) continue;
+			(evidence[index] ??= []).push(term);
+			lexical[index] += rarity * doc.sourceNorm;
+		}
 	}
 	// A generic name mentioned in a longer task is weak evidence, not an explicit
 	// lookup. Keep its bonus bounded and preserve the magnitude of BM25F matches.
-	const prose = rawTerms.length > 6;
 	const nameMatches = new Set<string>();
 	const exact = available.map(({ name }, index) => {
 		const match = name === directName ? 12 : exactScore(analysis.documents[index], queryPhrase, queryTerms);
@@ -918,17 +955,63 @@ function rankMatches(
 		if (hasSignal) addRrfSignal(fused, normalizedUsage, 0.35, eligible);
 	}
 
+	const stacks = rawTerms.filter(term => STACK_TERMS.has(term));
+	const discouraged = new Set<number>();
 	for (const index of eligible) {
-		const negative = new Set((ownRecordValue(profile.negativeHints, available[index].name) ?? []).flatMap(tokenize));
-		if (rawTerms.some((term) => negative.has(term))) fused[index] *= 0.55;
+		const stack = analysis.documents[index].stack;
+		if (conflictsWithStack(stack, stacks, evidence[index])) discouraged.add(index);
+		const hints = ownRecordValue(profile.negativeHints, available[index].name);
+		if (hints?.length) {
+			const negative = new Set(hints.flatMap(tokenize));
+			if (rawTerms.some((term) => negative.has(term))) discouraged.add(index);
+		}
+		if (discouraged.has(index)) fused[index] *= 0.55;
 		if (!prose) fused[index] *= 100;
 	}
 
+	// RRF's small rank gaps let one past use outrank several matching words.
+	// Keep a weak favorite behind corroborated hits, but let usage break comparable ties.
+	const corroborated = (i: number) => exact[i] >= 8
+		|| (!discouraged.has(i) && (exact[i] >= 7 || (evidence[i]?.length ?? 0) >= 2));
 	const sorted = [...eligible].sort((a, b) => Number(available[b].name === directName) - Number(available[a].name === directName)
+		|| (!prose && rawTerms.length >= 2 ? Number(corroborated(b)) - Number(corroborated(a)) : 0)
 		|| fused[b] - fused[a] || exact[b] - exact[a] || available[a].name.localeCompare(available[b].name));
 	const minTopK = clamp(Math.trunc(options.minTopK ?? 3), 0, available.length);
 	const maxTopK = clamp(Math.trunc(options.maxTopK ?? 16), minTopK, available.length);
 	const order = diversityOrder(sorted, available, fused, profile, maxTopK);
+
+	// RRF ranks are deliberately close together. Judge support on the original
+	// evidence instead, keeping the complete ranking available for pagination.
+	const first = order[0];
+	const direct = first !== undefined && available[first].name === directName;
+	const supported = (index: number): boolean => {
+		if (direct) return index === first;
+		const doc = analysis.documents[index];
+		if (nameMatches.has(doc.name) && (!prose || doc.namePhraseTokens.length > 1)) return true;
+		if (discouraged.has(index)) return false;
+		if (exact[index] >= 7) return true;
+		const terms = evidence[index] ?? [];
+		if (terms.length < 2) {
+			// A short lookup can be a single alias or typo. In a sentence, require
+			// a distinctive name component rather than one incidental prose word.
+			if (!terms.length) return index === first && rawTerms.length <= 2
+				&& (fuzzy[index] > 0 || (eligible.size === 1 && rawTerms.some(term => analysis.aliases.has(term))));
+			const [term] = terms;
+			// A matching task suffix can supply the second half of a compound need.
+			// The family alone is never evidence, and a repeated term adds no value.
+			if (index !== first && prose && corroborated(first) && doc.namePhraseTokens.length === 2
+				&& term === doc.namePhraseTokens[1] && !evidence[first]?.includes(term)
+				&& doc.namePhraseTokens[0] === analysis.documents[first].namePhraseTokens[0]) return true;
+			return term.length >= 4 && analysis.postings.get(term)?.length === 1
+				&& ((index === first && rawTerms.length >= 2 && rawTerms.length <= 3) || term === doc.namePhraseTokens[0]);
+		}
+		return index === first || lexical[index] >= lexical[first] * (prose ? 0.4 : 0.6);
+	};
+	let focusCount = 0;
+	while (focusCount < order.length && supported(order[focusCount])) {
+		if (focusCount && exact[first] >= 8 && exact[order[focusCount]] < 7) break;
+		focusCount++;
+	}
 
 	// Browsing needs only this order. Defer reasons and XML render costs to the prefetch path.
 	const describe = (index: number): RankedSkill => {
@@ -950,13 +1033,21 @@ function rankMatches(
 			marginalChars: analysis.documents[index].marginalChars ??= marginalRenderChars(skill),
 		};
 	};
-	return { order, available, describe, fingerprint: analysis.fingerprint, profile, minTopK, maxTopK, hasSignal, coverage, prose, nameMatches, rawTerms };
+	return { order, available, describe, fingerprint: analysis.fingerprint, profile, minTopK, maxTopK, hasSignal,
+		coverage, prose, nameMatches, rawTerms, stacks, evidence, supported, focusCount, direct };
 }
 
 /** Direct matches only. A contextual support skill is not evidence for a catalog rescue. */
-export function rankSkillNames(skills: readonly Skill[], query: string, options: SkillPrefetchOptions = {}): string[] {
+export function rankSkillQuery(skills: readonly Skill[], query: string, options: SkillPrefetchOptions = {}) {
 	const matches = rankMatches(skills, query, options);
-	return matches ? matches.order.map((index) => matches.available[index].name) : [];
+	return {
+		orderedNames: matches ? matches.order.map((index) => matches.available[index].name) : [],
+		focusCount: matches?.focusCount ?? 0,
+	};
+}
+
+export function rankSkillNames(skills: readonly Skill[], query: string, options: SkillPrefetchOptions = {}): string[] {
+	return rankSkillQuery(skills, query, options).orderedNames;
 }
 
 export function planSkillPrefetch(
@@ -974,19 +1065,12 @@ export function planSkillPrefetch(
 	const second = ranked[1]?.score ?? 0;
 	const gap = top > 0 ? clamp((top - second) / top, 0, 1) : 0;
 	const exactConfidence = (ranked[0]?.exactScore ?? 0) >= 7 ? 1 : (ranked[0]?.exactScore ?? 0) > 0 ? 0.5 : 0;
-	const confidence = hasSignal ? clamp(0.15 + 0.35 * coverage + 0.35 * exactConfidence + 0.15 * gap, 0, 1) : 0;
+	const confidence = matches.focusCount ? clamp(0.15 + 0.35 * coverage + 0.35 * exactConfidence + 0.15 * gap, 0, 1) : 0;
 	// Broad tasks often produce many similar low-value hits. Limit automatic
 	// metadata when enough terms match. Explicit search still pages every hit.
 	const compact = confidence >= 0.8 || (prose && coverage >= SUFFICIENT_LEXICAL_COVERAGE);
-	let desired = compact
-		? minTopK
-		: confidence <= 0.35
-			? maxTopK
-			: targetTopK;
-	if (!compact && desired > 0 && ranked.length > desired) {
-		const boundary = ranked[desired - 1]?.score ?? 0;
-		while (desired < maxTopK && (ranked[desired]?.score ?? 0) >= boundary * 0.9) desired += 1;
-	}
+	// These are ceilings, never a quota. Uncertainty and score ties do not earn more slots.
+	const desired = compact ? minTopK : targetTopK;
 
 	const protectedNames = new Set([
 		...profile.critical,
@@ -1009,6 +1093,7 @@ export function planSkillPrefetch(
 		if (ownRecordValue(profile.activation, primaryName)?.kind !== "specialist") return [];
 		return contextualSkillNames(profile.activation, primaryName).filter((name) => {
 			if (!availableByName.has(name) || selectedNames.has(name)) return false;
+			if (matches.stacks.length && conflictsWithStack(tokenize(name).find(term => STACK_TERMS.has(term)), matches.stacks)) return false;
 			const negative = new Set((ownRecordValue(profile.negativeHints, name) ?? []).flatMap(tokenize));
 			if (rawTerms.some((term) => negative.has(term))) return false;
 			const directIndex = directSelectionOrder.get(name);
@@ -1020,7 +1105,7 @@ export function planSkillPrefetch(
 		.filter(({ skill }) => nameMatches.has(skill.name) && !selectedNames.has(skill.name))
 		.map((entry) => entry.skill.name));
 	const reservedDirectLimit = Math.max(desired - 1, exactDirectNames.size);
-	const hasReachableContextualCandidate = desired >= 2
+	const hasReachableContextualCandidate = desired >= 2 && !matches.direct
 		&& exactDirectNames.size < desired
 		&& ranked.slice(0, desired).some((entry) => contextualNamesFor(entry.skill.name).length > 0);
 	const directOrder = hasReachableContextualCandidate
@@ -1033,22 +1118,34 @@ export function planSkillPrefetch(
 		&& directOrder.slice(0, reservedDirectLimit).some((entry) => contextualNamesFor(entry.skill.name).length > 0);
 	const directLimit = canReserveContextualSlot ? reservedDirectLimit : desired;
 	const directSelected: RankedSkill[] = [];
-	const attemptedDirect = new Set<string>();
-	const selectDirectUntil = (limit: number, entries: readonly RankedSkill[]): void => {
-		for (const entry of entries) {
-			if (directSelected.length >= limit) break;
-			if (selectedNames.has(entry.skill.name) || attemptedDirect.has(entry.skill.name)) continue;
-			attemptedDirect.add(entry.skill.name);
+	let nextDirect = 0;
+	let remaining = desired;
+	const covered = new Set<string>();
+	const selectDirectUntil = (limit: number): void => {
+		while (nextDirect < directOrder.length && directSelected.length < limit && remaining > 0) {
+			const entry = directOrder[nextDirect++];
+			if (selectedNames.has(entry.skill.name)) continue;
+			remaining--;
+			const index = matches.order[directSelectionOrder.get(entry.skill.name)!];
+			if (!matches.supported(index)) continue;
+			const terms = matches.evidence[index] ?? [];
+			if (directSelected.length && !nameMatches.has(entry.skill.name)) {
+				let novel = 0;
+				for (const term of terms) if (!covered.has(term)) novel++;
+				if (novel * (prose ? 3 : 2) < terms.length || !novel) continue;
+			}
 			if (ordinaryChars + entry.marginalChars > budget) {
+				remaining++; // A size miss may fall back to another strong hit; a relevance miss never expands the window.
 				skippedForBudget.push(entry.skill.name);
 				continue;
 			}
+			for (const term of terms) covered.add(term);
 			directSelected.push(entry);
 			selectedNames.add(entry.skill.name);
 			ordinaryChars += entry.marginalChars;
 		}
 	};
-	selectDirectUntil(directLimit, directOrder);
+	selectDirectUntil(directLimit);
 
 	let contextualEntry: RankedSkill | undefined;
 	if (canReserveContextualSlot) {
@@ -1083,7 +1180,7 @@ export function planSkillPrefetch(
 			if (contextualEntry) break;
 		}
 	}
-	if (!contextualEntry) selectDirectUntil(desired, ranked);
+	if (!contextualEntry) selectDirectUntil(desired);
 	directSelected.sort((left, right) =>
 		(directSelectionOrder.get(left.skill.name) ?? 0) - (directSelectionOrder.get(right.skill.name) ?? 0)
 	);
@@ -1099,6 +1196,7 @@ export function planSkillPrefetch(
 		query,
 		fingerprint: matches.fingerprint,
 		hasSignal,
+		focusCount: matches.focusCount,
 		confidence,
 		selected,
 		selectedNames: selected.map((skill) => skill.name),
@@ -1112,7 +1210,7 @@ export function renderSkillPrefetch(plan: SkillPrefetchPlan): string {
 	if (plan.selected.length === 0) return "";
 	return [
 		`<skill_prefetch catalog_sha256="${plan.fingerprint}">`,
-		"  <skill_resolver>Catalog metadata only, not loaded instructions or usage evidence. Load a relevant full skill with skill_search(action=load, name); no acknowledgment is needed.</skill_resolver>",
+		"  <skill_resolver>Catalog metadata only, not loaded instructions or usage evidence. Not exhaustive. Load via skill_search(action=load, name); no acknowledgment is needed.</skill_resolver>",
 		...plan.selected.map(renderFullSkill),
 		"</skill_prefetch>",
 	].join("\n");
@@ -1187,7 +1285,9 @@ export function searchSkillCatalog(
 		? decodeSearchCursor(options.cursor, plan.fingerprint, queryHash, rankHash)
 		: 0;
 	const intentMaxChars = clamp(Math.trunc(options.intentMaxChars ?? DEFAULT_INTENT_MAX_CHARS), 24, 240);
-	const page = plan.ranked.slice(offset, offset + pageSize);
+	const firstPageSize = Math.min(pageSize, plan.focusCount || 3);
+	const limit = !options.cursor && options.pageSize === undefined ? firstPageSize : pageSize;
+	const page = plan.ranked.slice(offset, offset + limit);
 	const topScore = plan.ranked[0]?.score ?? 0;
 	const items = page.map((entry): SkillSearchItem => ({
 		name: entry.skill.name,

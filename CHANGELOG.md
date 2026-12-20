@@ -2,8 +2,12 @@
 
 All notable changes are documented here.
 
-## Unreleased
+## 3.3.0 - 2026-12-20
 
+- Give distinctive source terms more weight on long requests. Preserve explicit name lookup and let the model judge the alternatives when text evidence is weak.
+- Use `/skill-optimizer init --keep` to refresh a filtered session without deleting hidden skills. Keep project hints local, preserve shadowed global cards, migrate only affected owners and restore earlier scope writes on a later replacement error.
+- Page large `retrieve_output` results at 32 KiB of original text. Continue within the same line range with the returned `startChar` offset.
+- Stop filling automatic skill suggestions with weak or redundant matches. Focus the first search page on supported results and keep alternatives available by cursor, including across languages.
 - Preview init changes in status and show added, updated and removed counts on success. Warn when loaded files have disappeared or changed since session start; run `/reload` before init.
 - Ask before pruning saved metadata for missing skills. RPC and headless runs with removals now require `/skill-optimizer init --prune`. Removal-only runs no longer require a model.
 - Show usage outside the loaded catalog separately. Confirmed global removals also clear matching usage records without sweeping unrelated project history.

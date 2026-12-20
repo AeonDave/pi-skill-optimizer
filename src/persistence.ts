@@ -82,14 +82,18 @@ function revision(content: string | Buffer): string {
 	return createHash("sha256").update(content).digest("hex");
 }
 
-function readText(path: string): { text: string; revision: string } | undefined {
+function readBytes(path: string): Buffer | undefined {
 	try {
-		const bytes = readFileSync(path);
-		return { text: bytes.toString("utf8"), revision: revision(bytes) };
+		return readFileSync(path);
 	} catch (err) {
 		if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
 		throw err;
 	}
+}
+
+function readText(path: string): { text: string; revision: string } | undefined {
+	const bytes = readBytes(path);
+	return bytes && { text: bytes.toString("utf8"), revision: revision(bytes) };
 }
 
 function readJson(path: string): unknown | undefined {
@@ -99,7 +103,10 @@ function readJson(path: string): unknown | undefined {
 
 /** Replace JSON atomically and return its exact written revision. Callers coordinate writers. */
 export function writeJsonAtomic(path: string, value: unknown): string {
-	const text = `${JSON.stringify(value, null, 2)}\n`;
+	return replaceAtomic(path, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+function replaceAtomic(path: string, text: string | Buffer): string {
 	mkdirSync(dirname(path), { recursive: true });
 	const temp = join(dirname(path), `.${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.tmp`);
 	let fd: number | undefined;
@@ -230,24 +237,36 @@ export function writeProfileFiles(writes: readonly ProfileWrite[], initVersion: 
 	const paths = writes.map((write) => write.path);
 	if (new Set(paths).size !== paths.length) throw new Error("duplicate path in profile write set");
 	return withFileLocks(paths, () => {
+		const originals = new Map<string, Buffer>();
 		for (const write of writes) {
-			const currentRevision = readText(write.path)?.revision ?? null;
-			if (currentRevision !== write.expectedRevision) throw new ConcurrentFileUpdateError(write.path);
+			const bytes = readBytes(write.path);
+			if ((bytes ? revision(bytes) : null) !== write.expectedRevision) throw new ConcurrentFileUpdateError(write.path);
+			if (bytes) originals.set(write.path, bytes);
 		}
 		const generatedAt = new Date(now).toISOString();
 		const revisions = new Map<string, string>();
-		for (const write of writes) {
-			const committedRevision = writeJsonAtomic(write.path, {
-				version: 2,
-				initVersion,
-				generatedAt,
-				skillCount: write.skillCount,
-				...write.profile,
-				skillHashes: write.hashes,
-			});
-			revisions.set(write.path, committedRevision);
+		try {
+			for (const write of writes) {
+				revisions.set(write.path, writeJsonAtomic(write.path, {
+					version: 2, initVersion, generatedAt, skillCount: write.skillCount,
+					...write.profile, skillHashes: write.hashes,
+				}));
+			}
+			return revisions;
+		} catch (error) {
+			// Undo a partial scope move while both locks are held. Not crash-atomic.
+			for (const [path, committed] of revisions) {
+				try {
+					if (readText(path)?.revision !== committed) throw new ConcurrentFileUpdateError(path);
+					const original = originals.get(path);
+					if (original) replaceAtomic(path, original);
+					else unlinkSync(path);
+				} catch (rollback) {
+					throw new AggregateError([error, rollback], `Profile rollback failed; inspect ${path}: ${String(rollback)}`);
+				}
+			}
+			throw error;
 		}
-		return revisions;
 	});
 }
 

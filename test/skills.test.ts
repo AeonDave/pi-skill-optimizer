@@ -10,6 +10,7 @@ import {
 	parseSkills,
 	planSkillPrefetch,
 	rankSkillNames,
+	rankSkillQuery,
 	renderSkillPrefetch,
 	renderStableSkillCatalog,
 	searchSkillCatalog,
@@ -183,16 +184,158 @@ test("a name in task prose cannot drown out the matching description or imply a 
 	assert.equal(searchSkillCatalog(catalog, "service", options).items[0].confidence, 1);
 });
 
-test("well-covered task prose keeps automatic suggestions small without shrinking explicit search", () => {
+test("a budget is not a quota: reject incidental overlap, even with usage, and preserve explicit search", () => {
+	const skills = [
+		skill("invoice-export", "Export invoices to a ledger with balanced totals."),
+		skill("screen-review", "Review the layout of a dashboard."),
+		skill("api-checks", "Review HTTP parameters and schema validation."),
+		skill("calendar", "Review the holiday calendar."),
+	];
+	const options = { minTopK: 3, targetTopK: 6, maxTopK: 8, usagePrior: { calendar: 500 } };
+	const unrelated = "Review the menu for a birthday dinner";
+	assert.deepEqual(planSkillPrefetch(skills, unrelated, options).selectedNames, []);
+	const query = "Review invoice export to a ledger";
+	assert.deepEqual(planSkillPrefetch(skills, query, options).selectedNames, ["invoice-export"]);
+	const first = searchSkillCatalog(skills, query, options);
+	assert.deepEqual(first.items.map(item => item.name), ["invoice-export"]);
+	assert.equal(first.total, 4);
+	assert.ok(first.nextCursor);
+	const tail = searchSkillCatalog(skills, query, { ...options, cursor: first.nextCursor });
+	assert.deepEqual(new Set(tail.items.map(item => item.name)), new Set(["screen-review", "api-checks", "calendar"]));
+});
+
+test("a second distinct intent survives while redundant and alias-only matches stay out", () => {
+	const skills = [
+		skill("schema-upgrade", "PostgreSQL schema rollback after migrations."),
+		skill("snapshot-guide", "Read PostgreSQL schema data."),
+		skill("browser-check", "Playwright accessibility test for browser pages."),
+		skill("device-probes", "Testing devices and running tests."),
+	];
+	const plan = planSkillPrefetch(skills, "PostgreSQL schema rollback and Playwright accessibility test");
+	assert.deepEqual(new Set(plan.selectedNames), new Set(["schema-upgrade", "browser-check"]));
+	assert.ok(plan.ranked.some(({ skill }) => skill.name === "device-probes"));
+});
+
+test("specific technology conflicts cannot win automatic placement over a matching or neutral guide", () => {
+	const kotlin = skill("kotlin-performance", "Measure performance and latency regressions in Kotlin.");
+	const rust = skill("rust-performance", "Measure performance and latency regressions in Rust.");
+	const neutral = skill("profiling", "Measure performance and latency across runtimes.");
+	const ts = skill("typescript-guide", "TypeScript latency.");
+	const query = "Measure TypeScript performance and latency regressions";
+	const choices = [kotlin, rust];
+	assert.deepEqual(planSkillPrefetch(choices, query).selectedNames, []);
+	assert.equal(rankSkillQuery(choices, query).focusCount, 0);
+	assert.equal(rankSkillQuery(choices, query).orderedNames.length, 2, "explicit search can still page the alternatives");
+	assert.deepEqual(planSkillPrefetch([...choices, neutral], query).selectedNames, [neutral.name]);
+	assert.equal(rankSkillQuery([...choices, ts], query, { usagePrior: { [kotlin.name]: 100 } }).orderedNames[0], ts.name);
+	assert.deepEqual(planSkillPrefetch(choices, "kotlin-performance").selectedNames, [kotlin.name]);
+	const profile = normalizeProfile({ activation: {
+		profiling: { kind: "specialist", tasks: ["software-change"] },
+		"kotlin-method": { kind: "workflow", tasks: ["software-change"] },
+	} });
+	assert.deepEqual(planSkillPrefetch([neutral, skill("kotlin-method", "Assess JVM costs.")], query, { profile }).selectedNames,
+		[neutral.name], "contextual hints must respect explicit constraints too");
+	assert.deepEqual(new Set(planSkillPrefetch(choices, "Compare Kotlin performance with Rust performance").selectedNames),
+		new Set(choices.map(({ name }) => name)));
+});
+
+test("JavaScript and TypeScript can use the same testing tools", () => {
+	const js = skill("javascript-testing", "Jest unit tests and mocks.");
+	assert.deepEqual(planSkillPrefetch([js], "write Jest unit tests for my TypeScript service").selectedNames, [js.name]);
+});
+
+test("a second named task in the leading family can qualify without pulling sibling alternatives", () => {
+	const files = [
+		skill("atlas-deploy", "Deploy and provision the Atlas production cluster."),
+		skill("atlas-audit", "Verify access policies for a running environment."),
+		skill("other-audit", "Verify access policies for a running environment."),
+		skill("atlas-archive", "Save production results."),
+	];
+	const query = "Deploy and provision the production cluster then audit it before handing over";
+	const plan = planSkillPrefetch(files, query);
+	assert.deepEqual(plan.selectedNames, ["atlas-deploy", "atlas-audit"]);
+	assert.deepEqual(planSkillPrefetch(files, query.replace("audit", "inspect")).selectedNames, ["atlas-deploy"]);
+});
+
+test("focused source evidence beats a long generic description in multi-step tasks", () => {
+	const files = [
+		skill("overview", "Inventory platform services telemetry workflows and document operations. " + "Detailed guidance for general processes. ".repeat(45)),
+		skill("storage", "Zettastore snapshot retention and restore."),
+		skill("dashboards", "Chronoview histogram rendering and alerting."),
+	];
+	const query = "Inventory platform services telemetry workflows, document operations, configure Zettastore snapshot retention and Chronoview histogram rendering";
+	// In the three-document catalog even the overview terms are unique; all three intents are valid.
+	assert.deepEqual(new Set(planSkillPrefetch(files, query).selectedNames), new Set(files.map(item => item.name)));
+	// Make platform vocabulary common so IDF actually distinguishes the specialists.
+	const catalog = [...files, ...Array.from({ length: 5 }, (_, i) => skill(`guide-${i}`, "Manage platform services workflows."))];
+	const plan = planSkillPrefetch(catalog, query, { minTopK: 2, targetTopK: 2, maxTopK: 2 });
+	assert.deepEqual(new Set(plan.selectedNames), new Set(["storage", "dashboards"]));
+});
+
+test("a whole name in words beats a related skill even when a negative hint overlaps", () => {
+	const skills = [
+		skill("test-driven-development", "Use a red green refactor cycle."),
+		skill("other-tests", "Test driven examples for a different framework."),
+	];
+	const profile = normalizeProfile({ negativeHints: { "test-driven-development": ["test"] } });
+	const page = rankSkillQuery(skills, "test driven development", { profile });
+	assert.equal(page.orderedNames[0], "test-driven-development");
+	assert.equal(page.focusCount, 1);
+});
+
+test("a one-word continuation is not an instruction to prefetch a skill mentioning that word", () => {
+	const notes = skill("release-notes", "Continue drafting release notes from merged pull requests.");
+	assert.deepEqual(planSkillPrefetch([notes], "continue").selectedNames, []);
+	const guides = Array.from({ length: 5 }, (_, i) => skill(`guide-${i}`, "Use Python to do various tasks."));
+	assert.deepEqual(planSkillPrefetch(guides, "python").selectedNames, []);
+	const ambiguous = [skill("browser-testing", "Browser testing."), skill("unit-testing", "Unit testing.")];
+	assert.deepEqual(planSkillPrefetch(ambiguous, "test").selectedNames, [], "no arbitrary winner from a shared alias");
+	assert.deepEqual(planSkillPrefetch(guides, "review python").selectedNames, []);
+	const first = searchSkillCatalog(guides, "python");
+	assert.equal(first.items.length, 3);
+	assert.equal(first.confidence, 0);
+	assert.ok(first.nextCursor);
+	assert.equal(searchSkillCatalog(guides, "python", { cursor: first.nextCursor }).items.length, 2);
+});
+
+test("a weak usage favorite cannot hide a strongly supported match from catalog rescue", () => {
+	const skills = [
+		skill("notes", "Restore notes from the archive."),
+		skill("pg-backup", "Postgres backup and restore procedures."),
+	];
+	const result = rankSkillQuery(skills, "postgres backup restore", { usagePrior: { notes: 1 } });
+	assert.deepEqual(result.orderedNames, ["pg-backup", "notes"]);
+	assert.equal(result.focusCount, 1);
+});
+
+test("partial generated examples cannot turn an unrelated query into a recommendation", () => {
+	const skills = [skill("badge-reader", "Manage access passes."), skill("editor", "Edit a document.")];
+	const profile = normalizeProfile({ queries: { "badge-reader": ["write a new card to the reader"] } });
+	const plan = planSkillPrefetch(skills, "write a birthday card", { profile });
+	assert.deepEqual(plan.selectedNames, []);
+	assert.equal(plan.ranked[0].skill.name, "badge-reader", "explicit discovery keeps weak matches");
+	assert.deepEqual(planSkillPrefetch(skills, "write a new card to the reader", { profile }).selectedNames, ["badge-reader"]);
+});
+
+test("exact lookup and weak singleton overlap do not recruit neighbors", () => {
+	const skills = [
+		skill("json", "JSON files."), skill("json-schema", "Validate JSON schemas."),
+		skill("json-editor", "Edit JSON files."), skill("schema-docs", "Document schema changes."),
+	];
+	assert.deepEqual(planSkillPrefetch(skills, "json-schema").selectedNames, ["json-schema"]);
+	assert.deepEqual(planSkillPrefetch(skills, "Write a family history and document my travels").selectedNames, []);
+});
+
+test("well-covered task prose does not repeat interchangeable descriptions or shrink explicit search", () => {
 	const catalog = Array.from({ length: 10 }, (_, i) =>
 		skill(`playbook-${i}`, "Trace production latency using percentile metrics for slow endpoints."));
 	const query = "Trace slow production endpoints using percentile latency metrics";
 	const options = { minTopK: 3, targetTopK: 5, maxTopK: 8 };
 	const plan = planSkillPrefetch(catalog, query, options);
-	assert.equal(plan.selected.length, 3);
+	assert.equal(plan.selected.length, 1);
 	assert.equal(plan.ranked.length, catalog.length);
 	assert.equal(searchSkillCatalog(catalog, query, options).total, catalog.length);
-	assert.equal(planSkillPrefetch(catalog, query, { ...options, minTopK: 4 }).selected.length, 4);
+	assert.deepEqual(planSkillPrefetch(catalog, query, { ...options, minTopK: 4 }).selectedNames, plan.selectedNames);
 });
 
 test("exact identity retains single letters, stopwords and numeric qualifiers without making them lexical noise", () => {
@@ -403,8 +546,8 @@ test("cluster diversity avoids spending adjacent slots on redundant skills", () 
 		targetTopK: 2,
 		maxTopK: 2,
 	});
-	assert.equal(plan.selectedNames[0], "alpha");
-	assert.equal(plan.selectedNames[1], "gamma");
+	assert.deepEqual(plan.ranked.slice(0, 2).map(({ skill }) => skill.name), ["alpha", "gamma"]);
+	assert.deepEqual(plan.selectedNames, ["alpha"], "diverse ranking need not inject identical evidence twice");
 });
 
 test("catalog ranking matches the full direct order regardless of prefetch render budget", () => {
@@ -433,8 +576,10 @@ test("marginal budget skips an oversized result and continues to a useful candid
 		minTopK: 1,
 		targetTopK: 1,
 		maxTopK: 2,
+		usagePrior: { "alpha-target": 1 }, // Exercise fallback from a genuinely first-ranked oversized hit.
 		fullRenderBudgetChars: 300,
 	});
+	assert.equal(plan.ranked[0].skill.name, "alpha-target");
 	assert.ok(plan.skippedForBudget.includes("alpha-target"));
 	assert.deepEqual(plan.selectedNames, ["beta-target"]);
 	assert.ok(plan.marginalChars <= 300);
@@ -683,6 +828,8 @@ test("a positive specialist match reserves one bounded contextual skill without 
 		"test-driven-development": { kind: "workflow", tasks: ["software-test"] },
 		"documentation-review": { kind: "behavioral", tasks: ["docs-review"] },
 	} });
+	assert.deepEqual(planSkillPrefetch(skills, "database-migration", { profile }).selectedNames,
+		["database-migration"], "a literal lookup does not need a companion");
 	const plan = planSkillPrefetch(skills, "database migration", {
 		profile,
 		minTopK: 2,

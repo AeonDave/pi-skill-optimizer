@@ -9,13 +9,13 @@ The third run adds synthetic topic cards to the isolated optimizer profile.
 
 | Installed skills | Stock Pi | Optimizer defaults | With prepared cards |
 | ---: | ---: | ---: | ---: |
-| 1 | 6,298 B | 8,153 B | 8,153 B |
-| 8 | 8,559 B | 8,972 B | 8,327 B |
-| 128 | 47,467 B | 15,978 B | 8,333 B |
-| 512 | 172,267 B | 17,764 B | 8,333 B |
+| 1 | 6,226 B | 8,176 B | 8,176 B |
+| 8 | 8,487 B | 8,995 B | 8,369 B |
+| 128 | 47,395 B | 16,025 B | 8,382 B |
+| 512 | 172,195 B | 17,787 B | 8,382 B |
 
 Measured on Windows with Node 26.3.0. Temporary path length affects byte counts.
-The declared tools alone occupy 2,841 B with stock Pi and 4,478 B with the plugin
+The declared tools alone occupy 2,841 B with stock Pi and 4,582 B with the plugin
 in this fixture. The sample cards share one topic. More topics increase directory
 size, and browsing or loading a skill adds subsequent requests. The experiment
 measures the first turn and excludes card generation. It supplies no provider
@@ -33,14 +33,14 @@ request body, tool schema and repeated message up to that answer.
 
 | Skills | Stock Pi | Default optimizer | Prepared topic cards |
 | ---: | ---: | ---: | ---: |
-| 1 | 13,255 B · 2 requests | 16,911 B · 2 | 16,897 B · 2 |
-| 8 | 17,777 B · 2 | 21,433 B · 2 | 17,245 B · 2 |
-| 128 | 95,593 B · 2 | 36,467 B · 2 | 32,363 B · 3 |
-| 512 | 345,193 B · 2 | 40,039 B · 2 | 32,363 B · 3 |
+| 1 | 13,111 B · 2 requests | 16,975 B · 2 | 16,943 B · 2 |
+| 8 | 17,633 B · 2 | 19,673 B · 2 | 17,329 B · 2 |
+| 128 | 95,449 B · 2 | 33,733 B · 2 | 27,014 B · 3 |
+| 512 | 345,049 B · 2 | 37,257 B · 2 | 27,014 B · 3 |
 
 These are reproducible transport measurements on Windows, Node 26.3.0. On this
 128-skill task, cards reduced the first request by 48% relative to the default
-index. The extra browse brought the saving over the completed task down to 11%.
+index. The extra browse brought the saving over the completed task down to 20%.
 The script follows a successful path on its first try. It measures the cost of
 that path and leaves discovery accuracy and billing to separate evaluations.
 
@@ -91,25 +91,25 @@ We kept 3,972 queries for which every labeled target remained available. Every
 23rd eligible query starting at index zero was used for exploration (173).
 The table reports only the other 3,799, in original order.
 
-| What the ranker returned | 3.2.4 | Current |
-|---|---:|---:|
-| An expected skill first | 881 (23.2%) | 2,430 (64.0%) |
-| At least one expected skill in five | 1,625 (42.8%) | 3,027 (79.7%) |
-| Every expected skill in five | 839 (22.1%) | 2,012 (53.0%) |
-| Every expected skill in ten | 1,442 (38.0%) | 2,289 (60.3%) |
+| What the ranker returned | 3.2.4 | 0ad4c57 | 3.3.0 |
+|---|---:|---:|---:|
+| An expected skill first | 881 (23.2%) | 2,430 (64.0%) | 2,559 (67.4%) |
+| At least one expected skill in five | 1,625 (42.8%) | 3,027 (79.7%) | 3,131 (82.4%) |
+| Every expected skill in five | 839 (22.1%) | 2,012 (53.0%) | 2,166 (57.0%) |
+| Every expected skill in ten | 1,442 (38.0%) | 2,289 (60.3%) | 2,407 (63.4%) |
 
 The largest gain came from preserving the magnitude of BM25F matches in
 task descriptions. Ranking by lexical score alone already put a target first
-in 2,419 cases in the current implementation. Giving an incidental word like
+in 2,419 cases at `0ad4c57`. Giving an incidental word like
 “report” the weight of an explicit skill name often displaced stronger matches.
 On the exploratory set, adding action, object and domain fields as one extra
 query hint reduced lexical top-one hits from 102 to 97. We left that out.
 
 Multi-skill requests remain difficult. Of 1,879 tasks requiring two or three
-skills, 657 had every target in five places and 827 in ten. A short list can
+skills, 746 had every target in five places and 904 in ten in 3.3.0. A short list can
 help find the first skill while missing another essential one.
 
-We also checked the cost of automatic suggestions after inspecting the
+We also checked the cost of automatic suggestions at `0ad4c57` after inspecting the
 ranking results. This part is exploratory. With the default settings and no
 cards, the suggested descriptions included all expected skills on 1,788
 tasks (47.1%), up from 614 (16.2%). The average rendered suggestion grew
@@ -117,6 +117,34 @@ from 1,427 to 1,583 characters. Expanding near ties on long, well-covered
 queries would have raised that to 3,609 characters for 2,178 complete hits.
 We kept the smaller default. These counts measure the planned metadata,
 before any whole-request size guard. Prepared topic cards skip this step.
+
+### Focused selection versus 0ad4c57
+
+The same 3,799 evaluation queries were replayed locally before and after the
+change. The 173 exploratory queries are excluded. This split has been used
+before; it is not a new blind test. These are **planned suggestions**, not actual
+model choices. Every query has at least one target and more than one skill
+can be labeled. An unlabeled skill is not necessarily irrelevant.
+
+| No-card prefetch | 0ad4c57 | 3.3.0 |
+| --- | ---: | ---: |
+| Suggestions matching a label | 3,633 / 11,417 (31.8%) | 3,800 / 10,298 (36.9%) |
+| Unlabeled suggestions | 7,784 | 6,498 |
+| Labeled skills covered | 3,633 / 6,127 (59.3%) | 3,800 / 6,127 (62.0%) |
+| Queries with all targets prefetched | 1,788 (47.1%) | 1,878 (49.4%) |
+| All targets prefetched, multi-skill queries | 516 / 1,879 | 573 / 1,879 |
+| Mean overlay characters | 1,583 | 1,308 |
+
+This adds 167 labeled suggestions while removing 1,286 unlabeled ones.
+An earlier filter alone cut complete coverage to 1,648 queries; the final
+version also rewards distinctive terms in focused descriptions and allows
+independent needs in a long request to have different strengths. With the
+default no-card page size the first search page contains all targets on
+2,355 queries, versus 2,289 previously. A fixed ten results would reach
+2,407 on the new ranking. The cursor preserves access to weaker matches.
+No provider cache hits or end-to-end token savings are inferred. For short
+incidental matches and abstention,
+`npm run bench:ranking` checks the actual selected set as well as the rank.
 
 To reproduce, run `node --import tsx scripts/skillret-bench.ts --public`.
 This opt-in script streams the public test files, checks both SHA-256 digests

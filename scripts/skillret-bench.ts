@@ -42,7 +42,8 @@ const cases = queries.filter(({ skill_ids }) => skill_ids.length && skill_ids.ev
 console.log(`${skills.length} unambiguous skills, ${cases.length} eligible queries. Name and description only.`);
 
 function counters() {
-	return { queries: 0, top1: 0, any5: 0, all5: 0, all10: 0, prefetchedAll: 0, prefetchChars: 0 };
+	return { queries: 0, top1: 0, any5: 0, all5: 0, all10: 0, firstPageAll: 0,
+		targets: 0, selected: 0, correct: 0, prefetchedAll: 0, prefetchChars: 0 };
 }
 const scores = { calibration: counters(), heldOut: counters(), singleHeldOut: counters(), multiHeldOut: counters() };
 for (const [i, { query, skill_ids }] of cases.entries()) {
@@ -57,6 +58,7 @@ for (const [i, { query, skill_ids }] of cases.entries()) {
 	const names = skill_ids.map((id) => byId.get(id)!);
 	const positions = names.map((name) => top.indexOf(name) + 1 || Infinity);
 	const prefetchChars = renderSkillPrefetch(plan).length;
+	const correct = plan.selectedNames.filter(name => names.includes(name)).length;
 	const groups = i % 23 === 0 ? [scores.calibration]
 		: [scores.heldOut, positions.length === 1 ? scores.singleHeldOut : scores.multiHeldOut];
 	for (const group of groups) {
@@ -65,6 +67,10 @@ for (const [i, { query, skill_ids }] of cases.entries()) {
 		group.any5 += Number(Math.min(...positions) <= 5);
 		group.all5 += Number(Math.max(...positions) <= 5);
 		group.all10 += Number(Math.max(...positions) <= 10);
+		group.firstPageAll += Number(Math.max(...positions) <= Math.min(10, plan.focusCount || 3));
+		group.targets += names.length;
+		group.selected += plan.selectedNames.length;
+		group.correct += correct;
 		group.prefetchedAll += Number(names.every((name) => plan.selectedNames.includes(name)));
 		group.prefetchChars += prefetchChars;
 	}

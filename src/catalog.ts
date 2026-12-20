@@ -145,6 +145,8 @@ export interface CatalogBrowseOptions {
 	 * Absent it, see the full-browse contract documented on `query`.
 	 */
 	orderedNames?: readonly string[];
+	/** Strong lexical prefix for rescue promotion and the first page. Never filters the bucket. */
+	focusCount?: number;
 	cursor?: string;
 	pageSize?: number;
 }
@@ -170,6 +172,8 @@ export interface CatalogBrowseResult {
 	items: readonly Readonly<CatalogBrowseItem>[];
 	/** Complete selected-bucket tag counts; omitted on cursor continuations. */
 	facets?: readonly Readonly<CatalogFacet>[];
+	/** Candidates are available for inspection, not strong textual suggestions. */
+	browseOnly?: true;
 	/** Remaining candidate names when the whole remainder fits one response. */
 	rest?: readonly string[];
 	nextCursor?: string;
@@ -186,6 +190,7 @@ interface CatalogBrowsePlan {
 	candidates: readonly Readonly<CatalogBrowseItem>[];
 	facets: readonly Readonly<CatalogFacet>[];
 	filterHash: string;
+	bucketSize?: number;
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -353,8 +358,8 @@ function renderPreparedDirectory(catalog: PreparedSkillCatalog, budgetChars = 4_
 	const text = [
 		"<!--skill-optimizer:tags:v1-->",
 		`<skill_directory version="${CATALOG_VERSION}" total="${catalog.total}" unclassified="${catalog.unclassified}">`,
-		'For each distinct need, choose the closest listed tag by meaning, regardless of task language. Use skill_search action="search" with tags and specific query terms. Matches outside the tag can appear too.',
-		'Compare card summaries. rest lists more names. Load instructions directly by exact name with action="load" if relevant.',
+		'For each distinct need, choose tags by meaning in any language. Use skill_search action="search" with tags and specific terms. Matches outside the tag can appear too.',
+		'Check task, language and tools. browseOnly means weak text evidence. Load only clear matches by exact name (action="load"), or none. Use nextCursor or rest for alternatives.',
 		"tag\tdescription\tcount",
 		...rows,
 		"</skill_directory>",
@@ -455,6 +460,7 @@ function rankedCards(
 	catalog: PreparedSkillCatalog,
 	order: readonly string[],
 	bucket?: PreparedSkillCatalog["skills"],
+	promotions = RESCUE_PROMOTION_LIMIT,
 ): CatalogBrowseItem[] {
 	const byName = new Map(catalog.skills.map((item) => [item.name, item]));
 	const remaining = bucket && new Map(bucket.map((item) => [item.name, item]));
@@ -465,7 +471,7 @@ function rankedCards(
 		if (!item) continue;
 		byName.delete(name); // Unknown names and repeats consume no rank.
 		const outside = remaining !== undefined && !remaining.delete(name);
-		if (outside && head.length >= RESCUE_PROMOTION_LIMIT) tail.push(browseCard(item));
+		if (outside && head.length >= promotions) tail.push(browseCard(item));
 		else head.push(browseCard(item, outside));
 	}
 	if (!remaining) return head;
@@ -492,9 +498,10 @@ function browsePrepared(
 	// Tag and empty browses are directory paths, so they page at the cap; a query-only
 	// lexical search keeps the old router's 10.
 	const defaultPageSize = tags.length || !query ? BROWSE_PAGE_SIZE : SEARCH_PAGE_SIZE;
-	const pageSize = Math.max(1, Math.min(BROWSE_PAGE_SIZE, Math.trunc(options.pageSize ?? defaultPageSize)));
+	let pageSize = Math.max(1, Math.min(BROWSE_PAGE_SIZE, Math.trunc(options.pageSize ?? defaultPageSize)));
 	if (!Number.isFinite(pageSize)) throw new RangeError("Invalid catalog page size");
-	const planKey = JSON.stringify({ tags, match, query, orderedNames: options.orderedNames });
+	const promotions = Math.min(RESCUE_PROMOTION_LIMIT, options.focusCount ?? RESCUE_PROMOTION_LIMIT);
+	const planKey = JSON.stringify({ tags, match, query, orderedNames: options.orderedNames, promotions });
 	let plan = plans?.get(planKey);
 	if (!plan) {
 		const bucket = tags.length ? catalog.skills.filter((item) => match === "all"
@@ -502,9 +509,10 @@ function browsePrepared(
 			: tags.some((tag) => item.tags.includes(tag))) : undefined;
 		const candidates = options.orderedNames === undefined
 			? (bucket ?? catalog.skills).map((item) => browseCard(item))
-			: rankedCards(catalog, options.orderedNames, bucket);
+			: rankedCards(catalog, options.orderedNames, bucket, promotions);
 		plan = {
 			candidates,
+			bucketSize: bucket?.length,
 			// Facets describe the selected bucket only: a lexical rescue never widens them.
 			facets: bucket ? facetsFor(bucket) : catalog.facets,
 			filterHash: fingerprintText(JSON.stringify({ tags, match, query, order: candidates.map(({ name }) => name) })),
@@ -517,15 +525,37 @@ function browsePrepared(
 	const { candidates, facets, filterHash } = plan;
 	const offset = options.cursor ? readCursor(options.cursor, catalog.fingerprint, filterHash, candidates.length) : 0;
 	const firstPage = offset === 0;
+	const automatic = firstPage && !!query && options.pageSize === undefined && options.focusCount !== undefined;
+	const focus = automatic ? options.focusCount ?? 0 : 0;
+	if (focus) {
+		// If all leading cards are rescues, still show one member of the requested bucket.
+		const bucketStart = tags.length ? candidates.findIndex((item) => !item.rescue) : 0;
+		pageSize = Math.min(pageSize, Math.max(bucketStart + 1, focus));
+	} else if (automatic) {
+		// Weak overlap must not hurt cross-language browsing or promote off-topic names.
+		pageSize = Math.min(pageSize, plan.bucketSize || 3);
+	}
 	const page = (end: number, rest?: readonly string[]): CatalogBrowseResult => measureResult({
 		total: candidates.length,
 		items: candidates.slice(offset, end),
+		...(query && options.focusCount === 0 && candidates.length ? { browseOnly: true as const } : {}),
 		...(firstPage ? { facets } : {}),
 		...(rest?.length ? { rest } : {}),
 		...(end < candidates.length ? { nextCursor: makeCursor(catalog.fingerprint, filterHash, end) } : {}),
 		usedChars: 0,
 	});
 	if (candidates.length === 0) return page(0);
+	// Cross-language browsing needs summaries. Only use the name preview if the full
+	// topic cannot fit in one response.
+	if (automatic && !focus && plan.bucketSize === candidates.length && candidates.length > REST_MIN_CARDS
+		&& candidates.length * 4 <= PAGE_BUDGET_CHARS) {
+		if (candidates.length <= pageSize) {
+			const complete = page(candidates.length);
+			if (complete.usedChars <= PAGE_BUDGET_CHARS) return complete;
+		}
+		const preview = page(REST_MIN_CARDS, candidates.slice(REST_MIN_CARDS).map(({ name }) => name));
+		if (preview.usedChars <= PAGE_BUDGET_CHARS) return preview;
+	}
 	let result: CatalogBrowseResult | undefined;
 	for (let end = offset + 1; end <= Math.min(candidates.length, offset + pageSize); end += 1) {
 		const candidate = page(end);
@@ -536,7 +566,7 @@ function browsePrepared(
 		result = candidate;
 	}
 	const paginated = result!;
-	if (!firstPage || paginated.items.length < REST_MIN_CARDS || paginated.items.length >= candidates.length) return paginated;
+	if (automatic || !firstPage || paginated.items.length < REST_MIN_CARDS || paginated.items.length >= candidates.length) return paginated;
 	// Any page with `rest` contains every name once, plus its quotes and at least one
 	// separator per name. Stop before repeatedly serializing an impossible remainder.
 	let namesFloor = 0;

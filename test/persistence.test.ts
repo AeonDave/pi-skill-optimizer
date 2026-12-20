@@ -271,6 +271,33 @@ test("profile writes reject stale snapshots instead of replacing newer data", ()
 	}
 });
 
+test("a failed second profile replacement restores the first scope byte-for-byte", (t) => {
+	const dir = tempDir();
+	const global = join(dir, "global.json");
+	const project = join(dir, "project.json");
+	const original = '{"critical":["retain-me"],"extra":42}\r\n';
+	writeFileSync(global, original);
+	const rename = fs.renameSync;
+	const stub = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+		if (String(to) === project) throw new Error("project replacement failed");
+		rename(from, to);
+	});
+	syncBuiltinESMExports();
+	try {
+		const write = { profile: EMPTY_PROFILE, hashes: {}, skillCount: 0 };
+		assert.throws(() => writeProfileFiles([
+			{ ...write, path: global, expectedRevision: readStoredProfile(global).revision },
+			{ ...write, path: project, expectedRevision: null },
+		], 6), /project replacement failed/);
+		assert.equal(readFileSync(global, "utf8"), original);
+		assert.deepEqual(readdirSync(dir), ["global.json"]);
+	} finally {
+		stub.mock.restore();
+		syncBuiltinESMExports();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("a profile revision binds the actual file bytes before UTF-8 decoding", () => {
 	const dir = tempDir();
 	try {

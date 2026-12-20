@@ -285,6 +285,68 @@ test("a partial catalog requires approval before any write or generation, even o
 	} finally { runtime.cleanup(); }
 });
 
+test("init --keep updates visible skills without pruning hidden cards, hashes, hints or usage", async () => {
+	const runtime = liveRuntime(2, 2);
+	try {
+		await runtime.command("init");
+		const path = getProfilePaths(runtime.root).global;
+		const before = readStoredProfile(path);
+		const usage = saveUsageDelta(getGlobalUsagePath(), { skill_1: { count: 7, lastUsed: Date.now() } });
+		runtime.skills.pop();
+		runtime.skills[0]!.description = "Revised description";
+		runtime.ctx.ui.confirm = async () => assert.fail("keep must not request deletion");
+		await runtime.command("init   --keep");
+		const after = readStoredProfile(path);
+		assert.equal(runtime.calls(), 2);
+		assert.notEqual(after.hashes.skill_0, before.hashes.skill_0);
+		assert.equal(after.hashes.skill_1, before.hashes.skill_1);
+		assert.deepEqual(after.profile.catalog?.cards.skill_1, before.profile.catalog?.cards.skill_1);
+		assert.deepEqual(loadUsageFile(getGlobalUsagePath()), usage);
+		assert.match(runtime.widgets.at(-1)![0]!, /\+0 ~1 -0/);
+		await runtime.command("init --keep");
+		assert.equal(runtime.calls(), 2);
+		assert.equal(readStoredProfile(path).revision, after.revision);
+	} finally { runtime.cleanup(); }
+});
+
+test("a different project skill with the same name never consumes the global card", async () => {
+	const runtime = liveRuntime(1, 2);
+	try {
+		await runtime.command("init");
+		const paths = getProfilePaths(runtime.root);
+		const original = readStoredProfile(paths.global);
+		runtime.skills[0]!.sourceInfo.scope = "project";
+		runtime.skills[0]!.description = "Distinct local guidance";
+		await runtime.command("init --keep");
+		const local = readStoredProfile(paths.project);
+		assert.equal(runtime.calls(), 2);
+		assert.ok(local.hashes.skill_0);
+		assert.notEqual(local.hashes.skill_0, original.hashes.skill_0);
+		assert.deepEqual(readStoredProfile(paths.global).profile, original.profile);
+		assert.deepEqual(readStoredProfile(paths.global).hashes, original.hashes);
+		await runtime.command("");
+		assert.match(runtime.notices.at(-1)!, /init readiness: current/);
+		assert.doesNotMatch(runtime.notices.at(-1)!, /scope repair/);
+		await runtime.command("init");
+		assert.equal(readStoredProfile(paths.project).revision, local.revision);
+		assert.equal(runtime.calls(), 2);
+	} finally { runtime.cleanup(); }
+});
+
+test("init rejects ambiguous options rather than falling through to status or pruning", async () => {
+	const runtime = liveRuntime(2, 1, { mode: "rpc" });
+	try {
+		for (const command of ["init prune", "init -prune", "init --keep --prune"]) {
+			await runtime.command(command);
+			assert.match(runtime.notices.at(-1)!, /usage: .*init.*--keep.*--prune/i);
+		}
+		assert.equal(runtime.calls(), 0);
+		assert.equal(existsSync(getProfilePaths(runtime.root).global), false);
+		await runtime.command("init   --prune");
+		assert.equal(runtime.calls(), 1);
+	} finally { runtime.cleanup(); }
+});
+
 test("RPC must explicitly opt in to profile removals, never to an empty catalog", async () => {
 	const rpc = liveRuntime(2, 1, { mode: "rpc" });
 	try {

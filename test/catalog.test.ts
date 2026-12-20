@@ -492,6 +492,28 @@ test("default page size is the cap for tag and empty browses and stays 10 for qu
 	assert.ok(JSON.stringify(clamped).length <= 3_000);
 });
 
+test("an incidental query term does not hide a multilingual topic behind a short preview", () => {
+	const small = diet(10);
+	const complete = createSkillCatalogBrowser(small.list, small.source).browse({
+		tags: ["review"], query: "prove instabili", orderedNames: [], focusCount: 0,
+	});
+	assert.equal(complete.items.length, 10, "keep all summaries when the entire topic fits");
+	assert.equal(complete.nextCursor, undefined);
+	const { list, source } = diet(40, "A moderately long note describing how to review a project and verify its tests.");
+	const browser = createSkillCatalogBrowser(list, source);
+	const options = { tags: ["review"], query: "prove di regressione api", orderedNames: [list[0].name] };
+	const weak = browser.browse({ ...options, focusCount: 0 });
+	assert.equal(weak.items.length, 3, "use the small preview when the complete names fit");
+	assert.equal(weak.items.length + (weak.rest?.length ?? 0), 40);
+	assert.ok(weak.nextCursor);
+	const next = browser.browse({ ...options, focusCount: 0, cursor: weak.nextCursor });
+	assert.equal(next.items[0].name, weak.rest![0]);
+	const strong = browser.browse({ ...options, focusCount: 1 });
+	assert.equal(strong.items.length, 1);
+	assert.equal(strong.rest, undefined);
+	assert.ok(strong.nextCursor);
+});
+
 test("bounded rescue promotion moves ranker top-3 outsiders into the head and caps at three", () => {
 	const names = ["bucket-a", "bucket-b", "bucket-c", "out-1", "out-2", "out-3", "out-4"];
 	const sources = names.map((name, index) => ({ name, description: `Source statement ${index}.` }));

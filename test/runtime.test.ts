@@ -387,6 +387,34 @@ test("history artifact handles stay retrievable across repeated contexts at the 
 	}
 });
 
+test("retrieve_output pages a giant line with separate continuation instructions and verbatim text", async () => {
+	const runtime = createRuntime();
+	try {
+		const text = "abc😀".repeat(15000) + "\r\nend";
+		const messages = ["a", "b"].map(toolCallId => ({
+			role: "toolResult", toolCallId, toolName: "report", content: [{ type: "text", text }],
+		}));
+		const [view] = await runtime.fire("context_with_system", { messages }) as { messages: typeof messages }[];
+		const id = view.messages[1].content[0].text.match(/same-as=(htr:[A-Za-z0-9_-]{43})/)?.[1];
+		assert.ok(id);
+		let startChar = 0;
+		let result = "";
+		do {
+			const page = await executeTool(runtime, "retrieve_output", { id, startChar }) as {
+				content: { text: string }[]; details: { nextChar?: number };
+			};
+			assert.ok(Buffer.byteLength(page.content[0].text) <= 32768);
+			result += page.content[0].text;
+			if (page.details.nextChar === undefined) break;
+			assert.equal(page.details.nextChar, result.length);
+			assert.ok(page.details.nextChar > startChar);
+			startChar = page.details.nextChar;
+			assert.ok(page.content[1]?.text.includes(`startChar=${startChar}`));
+		} while (result.length < text.length);
+		assert.equal(result, text);
+	} finally { runtime.dispose(); }
+});
+
 test("nested Pi codemode tool results remain exact and do not accrue output savings", async () => {
 	const runtime = createRuntime({
 		config: {
@@ -1041,6 +1069,62 @@ test("status command reports clear init readiness without changing the model pro
 	}
 });
 
+test("a focused tag query returns only the clear match first and preserves the entire bucket via cursor", async () => {
+	const skills = ["invoice-export", "payroll", "ledger-import", "tax-calculator", "calendar"].map((name, i) => ({
+		...modelSkill(name), description: i ? "Review ordinary business documents." : "Export invoices with balanced totals.",
+	}));
+	const runtime = createRuntime({ skills });
+	try {
+		writeFileSync(getProfilePaths(runtime.cwd).global, JSON.stringify({
+			catalog: { version: 1, cards: Object.fromEntries(skills.map(({ name, description }) => [
+				name, { summary: description, tags: ["office"], sourceHash: hashSkill(name, description) },
+			])) },
+		}));
+		const query = "invoice-export";
+		await runtime.fire("before_agent_start", { prompt: query, systemPromptOptions: { sections: {}, skills } });
+		const browse = async (cursor?: string) => {
+			const result = await executeTool(runtime, "skill_search", { action: "search", tags: ["office"], query, cursor }) as { content: Array<{ text: string }> };
+			return JSON.parse(result.content[0].text);
+		};
+		const first = await browse();
+		assert.equal(first.total, 5);
+		assert.deepEqual(first.items.map((item: Skill) => item.name), ["invoice-export"]);
+		assert.equal(first.rest, undefined);
+		assert.ok(first.nextCursor);
+		const tail = await browse(first.nextCursor);
+		assert.equal(tail.items.length, 4);
+		assert.ok(!tail.items.some((item: Skill) => item.name === "invoice-export"));
+		assert.equal(tail.nextCursor, undefined);
+	} finally { runtime.dispose(); }
+});
+
+test("a weak query does not promote unrelated skills into the requested topic", async () => {
+	const skills = [
+		{ ...modelSkill("calendar"), description: "Manage meetings." },
+		{ ...modelSkill("cookbook"), description: "Review recipes." },
+	];
+	const runtime = createRuntime({ skills });
+	try {
+		writeFileSync(getProfilePaths(runtime.cwd).global, JSON.stringify({
+			catalog: { version: 1, cards: Object.fromEntries(skills.map(({ name, description }, i) => [
+				name, { summary: description, tags: [i ? "other" : "office"], sourceHash: hashSkill(name, description) },
+			])) },
+		}));
+		const query = "Review tomorrow's meeting schedule";
+		await runtime.fire("before_agent_start", { prompt: query, systemPromptOptions: { sections: {}, skills } });
+		const browse = async (cursor?: string) => {
+			const result = await executeTool(runtime, "skill_search", { action: "search", tags: ["office"], query, cursor }) as { content: Array<{ text: string }> };
+			return JSON.parse(result.content[0].text);
+		};
+		const first = await browse();
+		assert.equal(first.total, 2);
+		assert.deepEqual(first.items.map((item: Skill) => item.name), ["calendar"]);
+		assert.equal(first.browseOnly, true, "never present a fallback browse as verified relevance");
+		assert.ok(first.nextCursor);
+		assert.equal((await browse(first.nextCursor)).items[0].name, "cookbook");
+	} finally { runtime.dispose(); }
+});
+
 test("catalog search never promotes a contextual-only companion as a lexical rescue", async () => {
 	const skills = [
 		{ ...modelSkill("database-migration"), description: "Plan database migrations." },
@@ -1298,6 +1382,22 @@ function skillSection(results: unknown[]): string {
 	const first = results[0] as { messages?: Array<{ sections?: Record<string, string> }> } | undefined;
 	return first?.messages?.[0]?.sections?.skills ?? "";
 }
+
+test("a partial existing card directory is not advertised as an all-name index", async () => {
+	const skills = Array.from({ length: 100 }, (_, i) => modelSkill("long-name-for-partial-catalog-skill-" + i));
+	const runtime = createRuntime({ skills });
+	try {
+		const first = skills[0];
+		const sourceHash = hashSkill(first.name, first.description);
+		writeFileSync(getProfilePaths(runtime.cwd).global, JSON.stringify({
+			initVersion: INIT_PROFILE_VERSION, skillHashes: { [first.name]: sourceHash },
+			catalog: { version: 1, cards: { [first.name]: { sourceHash, tags: ["review"], summary: "Review changes." } } },
+		}));
+		await runtime.fire("before_agent_start", { prompt: "Review the change.", systemPromptOptions: { sections: {}, skills } });
+		assert.ok(runtime.notifications.some(m => m.includes("/skill-optimizer init")));
+		assert.ok(!runtime.notifications.some(m => m.includes("in every request")));
+	} finally { runtime.dispose(); }
+});
 
 test("init notice quantifies the index a large catalog would replace", async () => {
 	const skills = Array.from({ length: 96 }, (_, index) =>

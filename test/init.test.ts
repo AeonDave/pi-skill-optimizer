@@ -9,7 +9,8 @@ import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, Skill } f
 import skillOptimizer from "../src/index.ts";
 import { getProfilePaths } from "../src/config.ts";
 import { readStoredProfile, writeProfileFiles } from "../src/persistence.ts";
-import { hashSkill, type SkillOptimizerProfile } from "../src/profile.ts";
+import { computeFinalHashes, hashSkill, normalizeProfile, pruneProfileNames, type SkillOptimizerProfile } from "../src/profile.ts";
+import { buildInitProfileWrites, planInitProfile } from "../src/init-profile.ts";
 import { INIT_PROFILE_VERSION } from "../src/init-prompt.ts";
 import { buildInitReadiness } from "../src/init-readiness.ts";
 import { CATALOG_TAGS } from "../src/catalog.ts";
@@ -51,6 +52,179 @@ function registerExtension(): CommandHandler {
 		return command!(args, ctx);
 	};
 }
+
+const planPaths = { global: "global.json", project: "project.json" };
+const planSkill = (name: string, scope: "user" | "project", description = `Description for ${name}`): Skill =>
+	({ name, description, sourceInfo: { scope } }) as Skill;
+const skillHash = ({ name, description }: Skill): string => hashSkill(name, description);
+const planCard = (skill: Skill) => ({ summary: skill.description, tags: [CATALOG_TAGS[0]!.id], sourceHash: skillHash(skill) });
+const planStored = (profile: SkillOptimizerProfile, hashes: Record<string, string>, initVersion = INIT_PROFILE_VERSION) =>
+	({ exists: true, profile, hashes, initVersion, revision: `revision-${initVersion}` });
+
+function pendingInitWrites(plan: ReturnType<typeof planInitProfile>) {
+	return buildInitProfileWrites({
+		paths: planPaths,
+		profile: pruneProfileNames(plan.baseProfile, [...plan.removed, ...plan.sourceChanges]),
+		hashes: computeFinalHashes(plan.hashes, plan.changed, plan.storedHashes),
+		skillCount: plan.summary.total,
+		projectNames: plan.projectNames,
+		retainedProject: plan.retainedProject,
+		globalRevision: "global-revision",
+		projectRevision: "project-revision",
+		projectExists: true,
+	});
+}
+
+test("manual and outdated project profiles do not regenerate current global owners or export local hints", () => {
+	const globalSkill = planSkill("global-owner", "user");
+	const global = planStored(normalizeProfile({
+		queries: { [globalSkill.name]: ["global query"] },
+		catalog: { version: 1, cards: { [globalSkill.name]: planCard(globalSkill) } },
+	}), { [globalSkill.name]: skillHash(globalSkill) });
+	const local = "local-manual";
+	const projectProfile = normalizeProfile({
+		critical: [globalSkill.name],
+		queries: { [globalSkill.name]: ["private query"], [local]: ["local query"] },
+		clusters: { mixed: [globalSkill.name, local] },
+		negativeHints: { [local]: ["local negative"] },
+		activation: { [local]: { kind: "behavioral", tasks: ["software-review"] } },
+	});
+	for (const version of [0, INIT_PROFILE_VERSION - 1]) {
+		const project = planStored(projectProfile, {}, version);
+		const unchanged = planInitProfile([globalSkill], planPaths, global, project, INIT_PROFILE_VERSION);
+		assert.deepEqual(unchanged.changed, [], `project init version ${version} cannot force global generation`);
+		assert.equal(unchanged.scopeRepair, false, "project-local hints are already in their intended scope");
+		const newGlobal = planSkill("new-global", "user");
+		const plan = planInitProfile([globalSkill, newGlobal], planPaths, global, project, INIT_PROFILE_VERSION);
+		assert.deepEqual(plan.changed, [newGlobal.name]);
+		assert.deepEqual(plan.removed, []);
+		const [globalWrite, projectWrite] = pendingInitWrites(plan);
+		assert.deepEqual(globalWrite, { path: planPaths.global, profile: global.profile, hashes: global.hashes,
+			skillCount: 1, expectedRevision: "global-revision" });
+		assert.deepEqual({ ...projectWrite, profile: { ...projectWrite.profile,
+			clusters: { mixed: [...projectWrite.profile.clusters.mixed].sort() } },
+		}, { path: planPaths.project, profile: projectProfile, hashes: {}, skillCount: 0, expectedRevision: "project-revision" });
+	}
+});
+
+test("init targets outdated loaded project owners and preserves their unchanged data before replacement", () => {
+	const globalSkill = planSkill("global-owner", "user");
+	const projectSkill = planSkill("project-owner", "project");
+	const global = planStored(normalizeProfile({ catalog: { version: 1, cards: { [globalSkill.name]: planCard(globalSkill) } } }),
+		{ [globalSkill.name]: skillHash(globalSkill) });
+	const project = planStored(normalizeProfile({
+		queries: { [projectSkill.name]: ["legacy project query"] },
+		catalog: { version: 1, cards: { [projectSkill.name]: planCard(projectSkill) } },
+	}), { [projectSkill.name]: skillHash(projectSkill) }, INIT_PROFILE_VERSION - 1);
+	const plan = planInitProfile([globalSkill, projectSkill], planPaths, global, project, INIT_PROFILE_VERSION, true);
+	assert.deepEqual(plan.changed, [projectSkill.name]);
+	assert.deepEqual(plan.sourceChanges, []);
+	const [globalWrite, projectWrite] = pendingInitWrites(plan);
+	assert.deepEqual(globalWrite.profile, global.profile);
+	assert.deepEqual(projectWrite.profile, project.profile);
+	assert.deepEqual(projectWrite.hashes, project.hashes);
+});
+
+test("a failed first generation retains a manually configured global owner too", () => {
+	const skill = planSkill("local-guide", "user");
+	const global = planStored(normalizeProfile({ queries: { [skill.name]: ["my routing phrase"] } }), {}, 0);
+	const plan = planInitProfile([skill], planPaths, global, undefined, INIT_PROFILE_VERSION);
+	assert.deepEqual(plan.changed, [skill.name]);
+	assert.deepEqual(pendingInitWrites(plan)[0].profile, global.profile);
+});
+
+test("a failed first generation for a manually configured project owner keeps its local hints", () => {
+	const projectSkill = planSkill("manual-project", "project");
+	const global = planStored(normalizeProfile({}), {});
+	const project = planStored(normalizeProfile({ queries: { [projectSkill.name]: ["manual project query"] } }), {}, 0);
+	const plan = planInitProfile([projectSkill], planPaths, global, project, INIT_PROFILE_VERSION);
+	assert.deepEqual(plan.changed, [projectSkill.name]);
+	const [globalWrite, projectWrite] = pendingInitWrites(plan);
+	assert.deepEqual(globalWrite.profile, global.profile);
+	assert.deepEqual(projectWrite.profile, project.profile);
+	assert.deepEqual(projectWrite.hashes, {});
+});
+
+test("keep preserves absent data in both scopes and still repairs loaded moves", () => {
+	const moved = planSkill("moved", "user");
+	const changed = planSkill("changed", "project");
+	const absentGlobal = planSkill("absent-global", "user");
+	const absentProject = planSkill("absent-project", "project");
+	const cardOnly = planSkill("card-only", "project");
+	const globalShared = planSkill("absent-shared", "user", "Global identity");
+	const projectShared = planSkill("absent-shared", "project", "Project identity");
+	const global = planStored(normalizeProfile({
+		queries: { [absentGlobal.name]: ["global query"], [globalShared.name]: ["global shared query"] },
+		catalog: { version: 1, cards: { [globalShared.name]: planCard(globalShared) } },
+	}), { [absentGlobal.name]: skillHash(absentGlobal), [globalShared.name]: skillHash(globalShared) });
+	const project = planStored(normalizeProfile({
+		queries: { [moved.name]: ["moving query"], [absentProject.name]: ["project query"], [projectShared.name]: ["project shared query"] },
+		catalog: { version: 1, cards: Object.fromEntries([moved, cardOnly, projectShared].map((skill) => [skill.name, planCard(skill)])) },
+	}), {
+		[moved.name]: skillHash(moved), [changed.name]: hashSkill(changed.name, "Stale description"),
+		[absentProject.name]: skillHash(absentProject), [projectShared.name]: skillHash(projectShared),
+	});
+	const plan = planInitProfile([moved, changed], planPaths, global, project, INIT_PROFILE_VERSION, true);
+	assert.deepEqual(plan.changed, [changed.name]);
+	assert.deepEqual(plan.removed, []);
+	assert.equal(plan.scopeRepair, true);
+	assert.ok(plan.projectNames.has(absentProject.name));
+	assert.equal(plan.hashes[absentProject.name], project.hashes[absentProject.name]);
+	const [globalWrite, projectWrite] = pendingInitWrites(plan);
+	assert.deepEqual(globalWrite.hashes, { ...global.hashes, [moved.name]: skillHash(moved) });
+	assert.deepEqual(globalWrite.profile.queries, { ...global.profile.queries, [moved.name]: ["moving query"] });
+	assert.deepEqual(globalWrite.profile.catalog?.cards, { [moved.name]: planCard(moved), [globalShared.name]: planCard(globalShared) });
+	assert.deepEqual(projectWrite.hashes, { [absentProject.name]: skillHash(absentProject), [projectShared.name]: skillHash(projectShared) });
+	assert.deepEqual(projectWrite.profile.queries, { [absentProject.name]: ["project query"], [projectShared.name]: ["project shared query"] });
+	assert.deepEqual(projectWrite.profile.catalog?.cards, { [cardOnly.name]: planCard(cardOnly), [projectShared.name]: planCard(projectShared) });
+	assert.deepEqual(new Set(planInitProfile([moved, changed], planPaths, global, project, INIT_PROFILE_VERSION).removed),
+		new Set([absentGlobal.name, absentProject.name, cardOnly.name, projectShared.name]));
+});
+
+test("init --keep commits a loaded move without dropping either scope's missing data", async () => {
+	const root = mkdtempSync(join(tmpdir(), "sko-init-keep-"));
+	const cwd = join(root, "project");
+	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = join(root, "agent");
+	try {
+		const paths = getProfilePaths(cwd);
+		const missingGlobal = planSkill("shared-missing", "user", "Unloaded global description");
+		const missingProject = planSkill("shared-missing", "project", "Unloaded project description");
+		const moved = planSkill("moved", "user");
+		const globalHashes = { [missingGlobal.name]: skillHash(missingGlobal) };
+		const projectHashes = { [missingProject.name]: skillHash(missingProject) };
+		writeProfileFiles([
+			{ path: paths.global, expectedRevision: null, skillCount: 1, hashes: globalHashes,
+				profile: normalizeProfile({ catalog: { version: 1, cards: { [missingGlobal.name]: planCard(missingGlobal) } } }) },
+			{ path: paths.project, expectedRevision: null, skillCount: 2, hashes: { ...projectHashes, [moved.name]: skillHash(moved) },
+				profile: normalizeProfile({ critical: [missingProject.name],
+					catalog: { version: 1, cards: { [missingProject.name]: planCard(missingProject), [moved.name]: planCard(moved) } },
+				}) },
+		], INIT_PROFILE_VERSION);
+		const notifications: string[] = [];
+		const ctx = {
+			cwd,
+			modelRegistry: {},
+			getSystemPromptOptions: () => ({ skills: [{
+				...moved, filePath: join(root, "SKILL.md"), baseDir: root, disableModelInvocation: false,
+			}] }),
+			ui: { notify(message: string) { notifications.push(message); }, setStatus() {} },
+		} as unknown as ExtensionContext;
+		await registerExtension()("init --keep", ctx);
+		const global = readStoredProfile(paths.global);
+		const project = readStoredProfile(paths.project);
+		assert.deepEqual(global.hashes, { ...globalHashes, [moved.name]: skillHash(moved) });
+		assert.deepEqual(global.profile.catalog?.cards, { [missingGlobal.name]: planCard(missingGlobal), [moved.name]: planCard(moved) });
+		assert.deepEqual(project.hashes, projectHashes);
+		assert.deepEqual(project.profile.catalog?.cards, { [missingProject.name]: planCard(missingProject) });
+		assert.deepEqual(project.profile.critical, [missingProject.name]);
+		assert.ok(notifications.some((message) => message.includes("init done")));
+	} finally {
+		if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+		rmSync(root, { recursive: true, force: true });
+	}
+});
 
 test("init repairs a project skill stored in the global profile without calling the model", async () => {
 	const root = mkdtempSync(join(tmpdir(), "sko-init-"));
