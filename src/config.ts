@@ -285,7 +285,9 @@ function applyEnvironment(
 }
 
 export function getAgentDir(environment: NodeJS.ProcessEnv = process.env): string {
-  return resolve(environment.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent"));
+  // Pi also expands a tilde the shell left in place.
+  const configured = environment.PI_CODING_AGENT_DIR?.replace(process.platform === "win32" ? /^~(?=$|[\\/])/ : /^~(?=$|\/)/, () => homedir());
+  return resolve(configured || join(homedir(), ".pi", "agent"));
 }
 
 export function getStateDir(environment: NodeJS.ProcessEnv = process.env): string {

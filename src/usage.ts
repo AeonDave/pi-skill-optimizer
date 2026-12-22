@@ -250,22 +250,6 @@ export function mergeUsageStats(base: SkillUsageStats, delta: SkillUsageStats): 
 	return Object.fromEntries(next);
 }
 
-/**
- * Pick conservative usage signals for future pinning.
- *
- * Do not feed every ranked/selected skill back into usage stats: ranking is a
- * retrieval decision, not proof that the model actually wanted the skill. We
- * record only explicit user mentions or prior skill tool invocations visible in
- * the conversation, filtered to skills that survived the current optimizer pass.
- */
-export function selectUsageRecordSkills(payload: unknown, selectedSkills: readonly string[]): string[] {
-	return [...new Set(collectSkillUsageEvidence(payload, selectedSkills).map((entry) => entry.name))];
-}
-
-export function usageRecordSignature(payload: unknown, names: readonly string[]): string {
-	return collectSkillUsageEvidence(payload, names).map((entry) => entry.key).sort().join("\n");
-}
-
 export const DEFAULT_USAGE_HALF_LIFE_DAYS = 30;
 
 export interface UsagePriorOptions {

@@ -110,6 +110,9 @@ test("real Pi loader/runner handles offline status, audit, search and verbatim s
 		const registered = runner.getAllRegisteredTools();
 		let active = registered.map(({ definition }) => definition.name);
 		runner.bindCore({
+
+			getSettings: () => ({}),
+
 			getAllTools: () => registered.map(({ definition, sourceInfo }) => ({ ...definition, sourceInfo })),
 			getActiveTools: () => [...active],
 			setActiveTools: (names: string[]) => { active = [...names]; },
@@ -396,6 +399,7 @@ test("real Pi loader/runner keeps a positive off-bucket lexical match inside the
 		const registered = runner.getAllRegisteredTools();
 		let active = registered.map(({ definition }) => definition.name);
 		runner.bindCore({
+			getSettings: () => ({}),
 			getAllTools: () => registered.map(({ definition, sourceInfo }) => ({ ...definition, sourceInfo })),
 			getActiveTools: () => [...active],
 			setActiveTools: (names: string[]) => { active = [...names]; },
@@ -511,6 +515,7 @@ test("real Pi loader/runner lets optimizer_tool_search activate initially deferr
 			.filter(({ definition }) => !["deferred", "codemode"].includes((definition as { exposure?: string }).exposure ?? ""))
 			.map(({ definition }) => definition.name);
 		runner.bindCore({
+			getSettings: () => ({}),
 			getAllTools: () => registered.map(({ definition, sourceInfo }) => ({ ...definition, sourceInfo })),
 			getActiveTools: () => [...active],
 			setActiveTools: (names: string[]) => { active = [...names]; },
@@ -634,6 +639,7 @@ test("catalog substitution reaches the provider payload when another extension f
 		const registered = runner.getAllRegisteredTools();
 		let active = registered.map(({ definition }) => definition.name);
 		runner.bindCore({
+			getSettings: () => ({}),
 			getAllTools: () => registered.map(({ definition, sourceInfo }) => ({ ...definition, sourceInfo })),
 			getActiveTools: () => [...active],
 			setActiveTools: (names: string[]) => { active = [...names]; },

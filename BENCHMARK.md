@@ -1,8 +1,8 @@
 # AUTO benchmark
 
-## Complete first request on Pi 1.10.0
+## Complete first request
 
-`npm run bench:request` launches the actual Pi CLI against a loopback provider.
+`npm run bench:request` launches the actual Pi CLI (1.11.0 here) against a loopback provider.
 The three runs use the same skill files, working directory, model, host tools and user
 message. The server counts the complete HTTP body, including tool declarations.
 The third run adds synthetic topic cards to the isolated optimizer profile.
@@ -21,7 +21,7 @@ size, and browsing or loading a skill adds subsequent requests. The experiment
 measures the first turn and excludes card generation. It supplies no provider
 billing, cache-hit or real-task relevance measurements.
 
-## Complete skill lookup on Pi 1.10.0
+## Complete skill lookup
 
 The same command also asks for a verification label present only in a skill body.
 Every trial starts with a fresh agent directory, so an earlier lookup cannot reveal
@@ -33,12 +33,12 @@ request body, tool schema and repeated message up to that answer.
 
 | Skills | Stock Pi | Default optimizer | Prepared topic cards |
 | ---: | ---: | ---: | ---: |
-| 1 | 13,111 B · 2 requests | 16,975 B · 2 | 16,943 B · 2 |
+| 1 | 13,111 B · 2 requests | 16,943 B · 2 | 16,943 B · 2 |
 | 8 | 17,633 B · 2 | 19,673 B · 2 | 17,329 B · 2 |
 | 128 | 95,449 B · 2 | 33,733 B · 2 | 27,014 B · 3 |
 | 512 | 345,049 B · 2 | 37,257 B · 2 | 27,014 B · 3 |
 
-These are reproducible transport measurements on Windows, Node 26.3.0. On this
+These are reproducible transport measurements on Windows, Node 26.3.0, Pi 1.11.0. On this
 128-skill task, cards reduced the first request by 48% relative to the default
 index. The extra browse brought the saving over the completed task down to 20%.
 The script follows a successful path on its first try. It measures the cost of
@@ -387,58 +387,6 @@ session shutdown, ignored late responses and widget/timer cleanup. No real model
 is needed for these local checks. They establish recovery and lifecycle behavior
 under the fixtures, not the accuracy of actual model-generated summaries or tags.
 
-## Published v2.0.0 snapshot
-
-Status: **completed**
-
-| Item | Value |
-| --- | --- |
-| Repository | `8a0b28a` (`v2.0.0`, 2026-09-01) |
-| Anonymized cases | 8 |
-| Distinct skills | 332 |
-| Real-provider work | 31 Luna calls |
-| Runtime/provider/model revision | Not recorded in the original run |
-| Provider-reported cache reads | 0 |
-| Invalid-response retries | 0 |
-| Project safety gate | **PASS** |
-| RTK external-comparator safety gate | **FAIL** |
-
-This is historical release evidence. It predates the provider-shape and bounded runtime-cache changes released in v2.1.0 and is not a measurement of the current working tree.
-
-No raw request, catalog, output, path, account identifier, hostname, or private corpus record is published.
-
-## Discovery results
-
-| Metric | Baseline | AUTO | Absolute change | Relative change |
-| --- | ---: | ---: | ---: | ---: |
-| Provider input | 28,177 tokens | 5,215 tokens | -22,962 tokens | **-81.5%** |
-| Stable skill base | 106,966 bytes | 11,993 bytes | -94,973 bytes | **-88.8%** |
-| End-model skill recall | 38% | 50% | **+12 pp** | - |
-| Overlay/prefetch recall | - | 58% | - | - |
-| Request overlay | - | 8,676 bytes | - | - |
-| Stable-base byte gate | - | PASS | - | - |
-
-End-model recall and overlay/prefetch recall measure different stages. The 58% value is not added to the 50% value and is not an end-to-end score. Exact local loading through a registered `skill_search` name is a resolver invariant; it does not imply that the model will discover or select that name.
-
-The stable-base gate confirms that unrelated requests did not change the query-independent AUTO prefix. Provider-reported cache reads were zero, so this run demonstrates deterministic bytes, not a cache-hit or cost improvement.
-
-## Output results
-
-Three output cases were evaluated from identical raw inputs.
-
-| Pipeline | Case 1 | Case 2 | Case 3 | Total | Reduction | Exact evidence by case | Semantic evidence by case |
-| --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
-| Raw | 3,876 | 4,004 | 1,219 | 9,099 | - | 100% / 100% / 100% | 100% / 100% / 100% |
-| Smart | 3,532 | 1,653 | 1,218 | 6,403 | **29.6%** | 100% / 100% / 100% | 100% / 100% / 100% |
-| Guarded extraction | 3,533 | 1,650 | 1,219 | 6,402 | **29.6%** | 100% / 100% / 100% | 100% / 100% / 100% |
-| RTK 0.42.4 | 1,793 | 500 | 244 | 2,537 | **72.1%** | 0% / 0% / 0% | 0% / 33% / 0% |
-
-Project smart and guarded-extraction paths retained 100% exact and semantic evidence. Both passed the project safety gate.
-
-RTK 0.42.4 is an external size comparator. Its smaller output did not retain the evidence required by this benchmark, so the external-comparator safety gate failed. This result applies only to RTK 0.42.4, these three cases, and this evidence definition. It is not a general assessment of RTK or its command-output use.
-
-Guarded extraction is accepted only when it is an ordered verbatim subsequence, retains protected evidence, clears both saving thresholds, and has a recoverable complete archive. Any rejection falls back to smart processing and then to the original.
-
 ## Evaluation questions
 
 The benchmark asks:
@@ -668,8 +616,8 @@ OpenAI, Anthropic, and Gemini expose different cache semantics. Stable bytes mak
 
 ## Scale boundary
 
-The historical provider benchmark covers 332 skills. Current synthetic transport
-checks cover 355, 2,000 and 10,000; neither establishes unbounded semantic quality.
+The synthetic transport checks cover 355, 2,000 and 10,000 skills. They don't establish
+semantic quality at any size.
 
 Without v6 cards, AUTO keeps every eligible name in the stable index. Its
 information floor grows linearly and can exceed `catalogBudgetChars`. Initialized
@@ -697,7 +645,7 @@ npm run bench:perf
 npm run bench:output
 ```
 
-`npm run bench` covers discovery, loading, determinism, pagination, provider normalization, identity, and fuzz invariants. `npm run bench:output` covers byte safety, evidence, archive recovery, columnar round trips, extraction guards, history behavior, and RTK ownership.
+`npm run bench` covers discovery, loading, determinism, pagination, provider normalization, identity, and fuzz invariants. `npm run bench:output` covers byte safety, evidence, columnar round trips, extraction guards, and RTK ownership. `npm test` covers archive recovery and history.
 
 `npm run bench:ranking` compares BM25F-only, AUTO without fuzzy and full AUTO on
 a small hand-authored synthetic fixture. It is a component diagnostic, not a
@@ -760,27 +708,6 @@ For a top-level `tools` array the report also ranks the ten largest declarations
 whole array, each complete declaration, and the encoded values of its description and parameter
 schema. A Chat Completions function includes its outer `function` wrapper. Gemini function groups
 contribute their wrapper to the array's framing bytes. Provider-specific entries stay in the total.
-
-#### Pi 1.7.0 description experiment
-
-A Windows Pi SDK session loaded the Persona development checkout and sent real OpenAI Chat
-Completions JSON to a loopback fixture. Its initial loadout exposed 19 tools. A comparison hook
-kept only the first sentence of each tool description in Pi's system tool declarations.
-
-| Initial request | Original bytes | First-sentence bytes |
-| --- | ---: | ---: |
-| Read a local TypeScript fixture | 45,790 | 32,389 |
-| Outline the same fixture | 45,798 | 32,397 |
-| Tool declarations in either request | 40,045 | 26,644 |
-
-Excluding those description fields, the two read requests were identical, including the argument
-schemas. The fixture selected `read` and `code_outline` respectively with the same `path` argument.
-Both first calls executed successfully in each arm. This verifies dispatch for supplied calls.
-Whether a model would choose the right tool and arguments from the shorter descriptions remains
-unmeasured. The change also removed Pi's read pagination guidance and Persona's instructions for
-choosing single-worker or parallel delegation. All 19 original descriptions already had clean
-edges, and none contained a whole parameter description verbatim. The runtime retains the
-registered descriptions.
 
 ## Publication checklist
 

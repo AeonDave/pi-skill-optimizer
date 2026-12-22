@@ -4,9 +4,9 @@
 
 Pi extension that reduces repeated request tokens through one AUTO discovery contract, dynamic tool activation, and recoverable tool-output reduction. TypeScript is loaded by Pi through jiti without a build step.
 
-Runtime floor: Pi 1.10.0 and Node.js 22.19, matching Pi. Use current Pi APIs; do not add shims for older runtimes. Reading existing user profiles is a data-preservation requirement, not a promise of support for old Pi versions.
+Runtime floor: Pi 1.11.0 and Node.js 22.19, matching Pi. Use current Pi APIs; do not add shims for older runtimes. Reading existing user profiles is a data-preservation requirement, not a promise of support for old Pi versions.
 
-Development host packages and integration tests currently target Pi 1.10.0. Keep all three Pi development packages aligned and use the host's TypeBox version. Wildcard peers remain host-provided.
+Development host packages and integration tests currently target Pi 1.11.0. Keep all three Pi development packages aligned and use the host's TypeBox version. Wildcard peers remain host-provided.
 
 ## Package distribution
 
@@ -63,7 +63,7 @@ Remote corpus and provider runs are explicit and never part of `npm test`.
 - `src/config.ts` - AUTO defaults, project/global normalization, provider scope, and boolean bypass.
 - `src/index.ts` - Pi hooks, state, activation, `skill_search`, `optimizer_tool_search`, `retrieve_output`, diagnostics, and commands.
 - `scripts/bench.ts` - deterministic AUTO invariants.
-- `scripts/output-bench.ts` - output, evidence, archive, columnar, and RTK benchmark.
+- `scripts/output-bench.ts` - output, evidence, columnar, and RTK benchmark.
 - `scripts/build-real-corpus.ts` and `scripts/evaluate-real-corpus.ts` - explicit private real-provider workflow.
 - `scripts/measure.ts` - serialized-size measurement.
 
@@ -97,10 +97,11 @@ Remote corpus and provider runs are explicit and never part of `npm test`.
 - Preserve the host grant for `optimizer_tool_search` and leave Pi's `tool_search`, active MCP tools and pending MCP namespaces under host control. `optimizer_tool_search` is model-only. Inactive `mcp__` tools are discoverable through Pi's native tools, which own schema declarability and server readiness.
 - Skip proactive pruning when codemode is active to preserve the current callable direct tools. Restore optimizer deferrals only within the observed baseline when its resolver is absent.
 - Search is paginated and activates bounded results through Pi's runtime API.
-- Never strand an in-progress provider tool loop by deactivating a used tool.
+- Never withdraw a tool the model has already seen. Pi records a withdrawal in the transcript and honors it on resume, where no search can offer the tool again. Defer only tools this branch never declared, and never one named in `defaultTools`: Pi does not restore an opt-in tool on resume. `session_tree` rebuilds this state from the new branch.
+- Leave every tool active in a delegated Persona worker (`PI_PERSONA_LEG=1`, read when the extension loads). Its saved contract includes the active tools. Persona and Mind control tools are always protected.
 - Bound schema indexing work so recursive or large schemas cannot dominate processing.
 - Empty or unrelated input preserves protected tools.
-- Replan at each `before_agent_start`, not every provider/tool event. Retain used and explicitly searched tools within the current baseline; distinguish the optimizer's own selection from an external active-set change and honor that new baseline. Never restore tools removed by a persona restriction. Schema routing is not a replacement for host authorization.
+- Replan at each `before_agent_start`, not every provider/tool event. Retain declared and explicitly searched tools within the current baseline; distinguish the optimizer's own selection from an external active-set change and honor that new baseline. Never restore tools removed by a persona restriction. Schema routing is not a replacement for host authorization.
 - Refresh config at session/agent start and explicit commands; hot hooks reuse it without reloading profile/usage or losing pending deltas. The environment bypass stays immediate.
 - Optimizer resolver validation and lookup failures throw through Pi's tool error path.
 
@@ -128,13 +129,14 @@ Remote corpus and provider runs are explicit and never part of `npm test`.
 - Persistent updates use atomic replacement.
 - Shared usage and statistics use a process lock and additive read-modify-write deltas.
 - Init checkpoints use revisions returned by their own committed writes, never a post-unlock reread that could adopt a concurrent writer's revision.
-- Publish only complete, synced owner records atomically. Never auto-delete an abandoned/corrupt lock with a racy compare-and-unlink; fail closed with exact manual-recovery guidance.
+- Publish only complete, synced owner records atomically. Recover a lock only when its local owner is provably dead (`ESRCH`), under an exclusive claim that re-reads it; never by age. On Linux the owner includes its PID namespace. A pre-3.4 lock names no host and must also be an hour old. Live, foreign-host and unreadable owners fail closed with exact manual-recovery guidance.
+- Session start and shutdown remove expired archives, orphan expiry records and staging files of dead processes. Match only names this code generates, at least an hour old. A fresh archive is checked without taking its lock.
 - Archives are immutable, content-addressed, SHA-256 verified, and TTL-cleaned.
 - Archive expiry is per-content metadata under the archive lock; readers/cleaners cannot impose their own shorter TTL. Re-saves only extend expiry; missing legacy metadata uses seven days, while malformed metadata fails closed without deletion.
 - Telemetry v3 is `requests`, `input`, `output`, `cacheRead`, `cacheWrite`, and `totalCost`.
 - Cache reads and writes come only from provider usage. Stable bytes do not prove a cache hit.
 - Keep characters and bytes separate from provider tokens and cost.
-- Usage evidence is bounded and decays; pruning protects current explicit evidence and configured skills.
+- Usage evidence comes from each message once, at Pi's `message_end`, never from replayed history. It is bounded and decays; pruning protects current explicit evidence and configured skills.
 
 ## Privacy invariants
 
@@ -159,8 +161,8 @@ Remote corpus and provider runs are explicit and never part of `npm test`.
 
 ## References
 
-- [Pi skills](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/skills.md)
-- [Pi extensions](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/extensions.md)
+- [Pi skills](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/skills.md)
+- [Pi extensions](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md)
 - [OpenAI tool search](https://developers.openai.com/api/docs/guides/tools-tool-search)
 - [Anthropic tool search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool)
 - [MCP tools](https://modelcontextprotocol.io/specification/2025-06-18/server/tools)

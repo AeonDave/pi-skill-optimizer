@@ -4,8 +4,8 @@
 
 ## Installation and updates
 
-Requires Pi 1.10.0 and Node.js 22.19 or newer. Development packages and host
-integration tests target Pi 1.10.0. Pi supplies the runtime libraries.
+Requires Pi 1.11.0 and Node.js 22.19 or newer. Development packages and host
+integration tests target Pi 1.11.0. Pi supplies the runtime libraries.
 
 ```bash
 pi install npm:@aeondave/pi-skill-optimizer
@@ -14,7 +14,7 @@ pi install npm:@aeondave/pi-skill-optimizer
 | Need | Command |
 | --- | --- |
 | Install only in this project | `pi install -l npm:@aeondave/pi-skill-optimizer` |
-| Pin version 3.3.0 | `pi install npm:@aeondave/pi-skill-optimizer@3.3.0` |
+| Pin version 3.4.0 | `pi install npm:@aeondave/pi-skill-optimizer@3.4.0` |
 | Update an unpinned install | `pi update npm:@aeondave/pi-skill-optimizer` |
 
 Restart Pi after installing or updating, then run `/skill-optimizer` to inspect
@@ -47,15 +47,15 @@ cards is a separate operation. Restart Pi after migrating.
 | `optimizer_tool_search` | Search tools deferred by AUTO and eligible extension tools. Activate bounded matches additively |
 | `retrieve_output` | Recover archived output or a deduplicated history result by opaque identifier |
 
-Exact skill loading accepts only registered names. Resource and location resolution use canonical paths and containment checks to reject traversal and symlink escape. Search cursors bind to the query, catalog and ranked name order; a changed profile or usage prior that reorders results requires a new search, rather than duplicating or skipping a page. This is an exact local resolver guarantee, not a guarantee that the model will select the right skill; see the separate [ranking diagnostics](RANKING.md) and [historical model benchmark](../BENCHMARK.md).
+Exact skill loading accepts only registered names. Resource and location resolution use canonical paths and containment checks to reject traversal and symlink escape. Search cursors bind to the query, catalog and ranked name order; a changed profile or usage prior that reorders results requires a new search, rather than duplicating or skipping a page. This is an exact local resolver guarantee, not a guarantee that the model will select the right skill; see the separate [ranking diagnostics](RANKING.md) and [live model trials](../BENCHMARK.md#live-model-skill-selection).
 
 `excludeSkills` filters optimizer-managed discovery and search by case-insensitive name or prefix. For example, `["draft-*", "internal-notes"]` hides every name beginning with `draft-` as well as `internal-notes`. The same rules apply to the compact index, topic cards and recent-skill hints. Pi controls the prompt when native fallback applies. Explicit loading by the exact registered name remains case-sensitive and available. The three resolver tools return their content without another output-reduction pass, so full skill instructions and recovered originals remain readable.
 
 ### Tool search and host grants
 
-Use `optimizer_tool_search` for tools deferred by AUTO and eligible extension tools configured with `deferred` or `codemode` exposure. Matching results activate additively. Unrelated fallback results only appear in the search page. Use Pi's built-in `tool_search` and codemode `api()` for MCP discovery. Pi decides which MCP schemas can be declared to the model. The optimizer preserves Pi's active MCP tools and skips proactive deferral while codemode is active so scripts keep their callable tools.
+Use `optimizer_tool_search` for tools deferred by AUTO and eligible extension tools configured with `deferred` or `codemode` exposure. Matching results activate additively. Unrelated fallback results only appear in the search page. AUTO defers a tool only while the model has never seen it in this conversation. It never defers tools you list in `defaultTools` or `alwaysTools`, Persona and Mind controls, or any tool of a delegated Persona worker. Use Pi's built-in `tool_search` and codemode `api()` for MCP discovery. Pi decides which MCP schemas can be declared to the model. The optimizer preserves Pi's active MCP tools and skips proactive deferral while codemode is active so scripts keep their callable tools.
 
-When Pi or a persona removes active tools during a session, the remaining exact names become the optimizer's discovery baseline. Search and `alwaysTools` respect that selection. Pi can add individual tools again during the session. A new session starts from its own host selection. Search reports a tool as activated only when Pi confirms it is active.
+When Pi or a persona removes active tools during a session, the remaining exact names become the optimizer's discovery baseline. Search and `alwaysTools` respect that selection. Pi can add individual tools again during the session. A new session, or another branch opened with `/tree`, starts from its own host selection. Search reports a tool as activated only when Pi confirms it is active.
 
 Pi's built-in search can expose registered deferred tools independently. Use host tool exclusions
 or the persona's execution policy to deny a capability.
@@ -99,7 +99,7 @@ Global configuration lives at `~/.pi/agent/skill-optimizer/config.json`. In a wo
 | `excludeSkills` | `[]` | Skills intentionally removed from discovery |
 | `providers` | `[]` | Provider allowlist; empty means all |
 | `toolPrefetchMax` | `5` | Maximum proactive tool activation |
-| `toolSearchPageSize` | `8` | Default tool-search page size |
+| `toolSearchPageSize` | `8` | Default and largest tool-search page, up to 50 |
 | `alwaysTools` | `[]` | Keep matching baseline tools active and admit matching extension-deferred tools when AUTO plans tool selection |
 | `historyDedupMinBytes` | `4096` | Minimum result size for history deduplication |
 | `usageHalfLifeDays` | `30` | Usage-evidence decay half-life |
@@ -149,16 +149,21 @@ Output recovery uses the current user’s temporary directory. On POSIX, the arc
 Profile updates use atomic replacement with revision checks; usage and statistics merge lock-serialized additive deltas. Archive content is immutable and SHA-256 verified. A separate expiry record belongs to each archive: saving identical content may extend its retention, but a reader or project with a shorter TTL cannot shorten it. Legacy archives without expiry records get a fixed seven-day lifetime from their last modification; corrupt expiry records fail closed without deleting content. Usage evidence is bounded and decays over time.
 
 Lock ownership is published atomically only after the complete record is synced.
-Locks are never reclaimed automatically: a stale timestamp or apparently dead PID
-is not a safe compare-and-delete operation across concurrent processes. A crash
-can leave a lock behind. If a write reports a lock timeout, stop the Pi processes
-using that optimizer data, remove only the exact `.lock` file named in the error,
-then retry. Do not delete the profile, usage, stats or archive data.
+A lock left by a killed process on this computer is recovered at the next write. One
+process at a time may do so, and only after the operating system confirms that the owner
+is gone; age is never proof. A lock written before 3.4 doesn't name its computer, so it
+must also be an hour old. A lock from another computer or container, or with unreadable
+content, stays. `/skill-optimizer` then shows that statistics are not saved and names the file:
+stop the Pi processes using that data, remove only that `.lock` file, then retry. Do not
+delete the profile, usage, stats or archive data.
+
+Session start and exit also remove expired outputs and, after an hour, temporary files
+left by killed processes.
 Storage must support same-directory hard links (as on ordinary NTFS, APFS and
 ext4 volumes); unsupported filesystems fail the write rather than weakening
 locking. Network and unusual filesystems are not qualified by the local tests.
 
-Recovery preserves original LF, CRLF, CR and mixed line endings, including the selected lines' terminators. A `retrieve_output` fragment contains up to 32 KiB of original UTF-8 text. For an oversized line window, the second text block gives a `startChar` continuation (zero-based UTF-16 offset, also in `details.nextChar`). Repeat the same ID, start line and line count with that offset, concatenating **only the first text block** of each fragment until there is no continuation. Adjacent pages concatenate to the original text; asking past the end returns an empty page. Invalid Unicode strings containing unpaired UTF-16 surrogates are left unreduced rather than archived with replacement characters.
+Recovery preserves original LF, CRLF, CR and mixed line endings, including the selected lines' terminators. A `retrieve_output` fragment contains up to 32 KiB of original UTF-8 text. For an oversized line window, the second text block gives a `startChar` continuation (zero-based UTF-16 offset, also in `details.nextChar`). When lines remain after the window, that second block names the next `startLine` instead. Repeat the same ID, start line and line count with that offset, concatenating **only the first text block** of each fragment until there is no continuation. Adjacent pages concatenate to the original text; asking past the end returns an empty page. Invalid Unicode strings containing unpaired UTF-16 surrogates are left unreduced rather than archived with replacement characters.
 
 Nested codemode results retain their exact content and contribute zero output
 savings. For top-level results AUTO preserves Pi's structured result when it

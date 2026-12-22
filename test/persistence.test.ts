@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import fs, { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { test } from "node:test";
@@ -11,23 +11,20 @@ import {
 	ConcurrentFileUpdateError,
 	cleanupTemporaryOutputs,
 	DEFAULT_OUTPUT_ARCHIVE_TTL_MS,
-	loadStatsFile,
 	loadStatsSnapshot,
-	loadExtractionTelemetryFile,
-	loadProviderCacheTelemetryFile,
 	loadUsageFile,
 	pruneUsageFile,
 	readStoredProfile,
+	removeAbandonedTemporaries,
 	resolveTemporaryOutput,
-	saveStatsDelta,
 	saveStatsDeltas,
-	saveProviderCacheTelemetryDelta,
 	saveTemporaryOutput,
 	saveUsageDelta,
 	writeProfileFiles,
 	withFileLocks,
 } from "../src/persistence.ts";
 import { EMPTY_PROFILE } from "../src/profile.ts";
+import { EMPTY_EXTRACTION_TELEMETRY, EMPTY_SAVINGS } from "../src/stats.ts";
 
 function tempDir(): string {
 	return mkdtempSync(join(tmpdir(), "skill-optimizer-test-"));
@@ -78,21 +75,102 @@ test("a stale timestamp cannot steal a lock from a live owner", () => {
 	}
 });
 
-test("an old lock is preserved and reports safe manual recovery guidance", () => {
+function deadPid(): number {
+	const child = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], { encoding: "utf8", windowsHide: true });
+	assert.equal(child.status, 0);
+	return Number(child.stdout);
+}
+
+/** What this process writes after its PID, time and random part. */
+function lockHost(directory: string): string {
+	const path = join(directory, "probe.json");
+	return withFileLocks([path], () => readFileSync(`${path}.lock`, "utf8")).split(":").slice(3).join(":");
+}
+
+test("a lock left by a killed local process is recovered at once, one from another host is not", () => {
 	const directory = tempDir();
 	try {
-		const owner = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], { encoding: "utf8", windowsHide: true });
-		assert.equal(owner.status, 0);
-		const path = join(directory, "abandoned.json");
-		const record = `${owner.stdout.trim()}:1:abc123`;
-		writeFileSync(`${path}.lock`, record, "utf8");
-		const old = new Date(Date.now() - 60_000);
-		utimesSync(`${path}.lock`, old, old);
-		assert.throws(
-			() => withFileLocks([path], () => assert.fail("must not steal an abandoned lock")),
-			/confirm no optimizer process is using it.*remove the lock file/i,
-		);
-		assert.equal(readFileSync(`${path}.lock`, "utf8"), record);
+		const path = join(directory, "abandoned.json"), pid = deadPid();
+		const old = new Date(Date.now() - 2 * 60 * 60_000);
+		// Before 3.4 a lock named no host. It may belong to a container this process cannot see into.
+		writeFileSync(`${path}.lock`, `${pid}:1:abc123`);
+		assert.throws(() => withFileLocks([path], () => assert.fail("took a recent lock of unknown origin")), /timed out waiting/);
+		for (const record of [`${pid}:1:abc123`, `${pid}:1:abc123:${lockHost(directory)}`]) {
+			writeFileSync(`${path}.lock`, record, "utf8");
+			if (record.split(":").length === 3) utimesSync(`${path}.lock`, old, old);
+			const started = performance.now();
+			saveUsageDelta(path, { survived: { count: 1, lastUsed: 1 } });
+			assert.ok(performance.now() - started < 200, "recovery does not wait for the contention timeout");
+		}
+		assert.equal(loadUsageFile(path).survived?.count, 2);
+		assert.deepEqual(readdirSync(directory), ["abandoned.json"]);
+		const foreign = `${pid}:1:abc123:${hostname()} in another container`;
+		writeFileSync(`${path}.lock`, foreign, "utf8");
+		assert.throws(() => withFileLocks([path], () => assert.fail("stole another host's lock")), /remove the lock file/i);
+		assert.equal(readFileSync(`${path}.lock`, "utf8"), foreign);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("a recovery already claimed by a live process is left to it; an abandoned claim is not in the way", () => {
+	const directory = tempDir();
+	try {
+		const path = join(directory, "claimed.json"), pid = deadPid(), lock = `${pid}:1:abc123:${lockHost(directory)}`;
+		const claim = (owner: number): string => join(directory, `claimed.json.lock.claim-${owner}-${"a".repeat(24)}`);
+		writeFileSync(`${path}.lock`, lock, "utf8");
+		writeFileSync(claim(process.pid), "");
+		assert.throws(() => withFileLocks([path], () => assert.fail("two recoveries ran together")), /timed out waiting/);
+		assert.equal(readFileSync(`${path}.lock`, "utf8"), lock);
+		unlinkSync(claim(process.pid));
+		writeFileSync(claim(pid), "");
+		assert.throws(() => withFileLocks([path], () => assert.fail("another container may be recovering")), /timed out waiting/);
+		assert.ok(existsSync(claim(pid)), "a fresh claim is never removed, even if its process is not visible here");
+		const old = new Date(Date.now() - 2 * 60 * 60_000);
+		utimesSync(claim(pid), old, old);
+		assert.equal(withFileLocks([path], () => "recovered"), "recovered");
+		assert.deepEqual(readdirSync(directory), []);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("a lock that changes hands while its recovery is being claimed stays with the new owner", (t) => {
+	const directory = tempDir();
+	try {
+		const path = join(directory, "successor.json"), lock = `${path}.lock`;
+		const host = lockHost(directory), successor = `${process.pid}:2:def456:${host}`;
+		writeFileSync(lock, `${deadPid()}:1:abc123:${host}`);
+		const write = fs.writeFileSync;
+		const spy = t.mock.method(fs, "writeFileSync", (...args: Parameters<typeof write>) => {
+			write(...args);
+			if (String(args[0]).includes(".claim-")) write(lock, successor);
+		});
+		syncBuiltinESMExports();
+		try { assert.throws(() => withFileLocks([path], () => assert.fail("removed a successor's lock")), /timed out waiting/); }
+		finally { spy.mock.restore(); syncBuiltinESMExports(); }
+		assert.equal(readFileSync(lock, "utf8"), successor);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("a lock another process is deleting is contention, not a failure", { skip: process.platform !== "win32" }, (t) => {
+	const directory = tempDir();
+	try {
+		const path = join(directory, "busy.json");
+		writeFileSync(`${path}.lock`, `${deadPid()}:1:abc123:${lockHost(directory)}`);
+		const busy = () => Object.assign(new Error("in use"), { code: "EPERM" });
+		const read = fs.readFileSync, link = fs.linkSync;
+		let reads = 0, links = 0;
+		const spies = [
+			t.mock.method(fs, "readFileSync", (...args: Parameters<typeof read>) => { if (String(args[0]).endsWith(".lock") && reads++ === 0) throw busy(); return read(...args); }),
+			t.mock.method(fs, "linkSync", (...args: Parameters<typeof link>) => { if (links++ === 0) throw busy(); return link(...args); }),
+		];
+		syncBuiltinESMExports();
+		try { assert.equal(withFileLocks([path], () => "recovered"), "recovered"); }
+		finally { for (const spy of spies) spy.mock.restore(); syncBuiltinESMExports(); }
+		assert.ok(reads > 1 && links > 1);
 	} finally {
 		rmSync(directory, { recursive: true, force: true });
 	}
@@ -131,7 +209,7 @@ test("a published lock always contains a complete owner record", () => {
 	try {
 		const path = join(directory, "complete.json");
 		withFileLocks([path], () => {
-			assert.match(readFileSync(`${path}.lock`, "utf8"), new RegExp(`^${process.pid}:\\d+:[a-f0-9]{24}$`));
+			assert.match(readFileSync(`${path}.lock`, "utf8"), new RegExp(`^${process.pid}:\\d+:[a-f0-9]{24}:.+$`));
 		});
 		assert.equal(existsSync(`${path}.lock`), false);
 	} finally {
@@ -226,6 +304,7 @@ test("cross-process writers preserve every additive usage delta behind a start b
 			() => Array.from({ length: workerCount }, (_, worker) => existsSync(join(directory, `ready-${worker}`))).every(Boolean),
 			Math.max(1, deadlineAt - Date.now()),
 		);
+		writeFileSync(`${path}.lock`, `${deadPid()}:1:abc123:${lockHost(directory)}`); // every writer races to recover it
 		writeFileSync(gatePath, String(deadlineAt));
 		const outcomes = await Promise.all(exits);
 		for (const [worker, outcome] of outcomes.entries()) {
@@ -346,14 +425,14 @@ test("usage and stats persistence merge deltas into the latest locked snapshot",
 			alpha: { count: 3, lastUsed: 200 },
 			beta: { count: 1, lastUsed: 150 },
 		});
-		saveStatsDelta(statsPath, { skills: 10, tools: 2, output: 0 });
+		saveStatsDeltas(statsPath, { skills: 10, tools: 2, output: 0 }, EMPTY_EXTRACTION_TELEMETRY);
 		saveStatsDeltas(
 			statsPath,
 			{ skills: 3, tools: 0, output: 7 },
 			{ attempts: 2, accepted: 1, fallbackEvidence: 1, fallbackSavings: 0, fallbackError: 0 },
 		);
-		assert.deepEqual(loadStatsFile(statsPath), { skills: 13, tools: 2, output: 7 });
-		assert.deepEqual(loadExtractionTelemetryFile(statsPath), { attempts: 2, accepted: 1, fallbackEvidence: 1, fallbackSavings: 0, fallbackError: 0 });
+		assert.deepEqual(loadStatsSnapshot(statsPath).savings, { skills: 13, tools: 2, output: 7 });
+		assert.deepEqual(loadStatsSnapshot(statsPath).extraction, { attempts: 2, accepted: 1, fallbackEvidence: 1, fallbackSavings: 0, fallbackError: 0 });
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -369,15 +448,40 @@ test("provider cache deltas atomically migrate v2 stats to v3", () => {
 			lifetime: { skills: 10, tools: 2, output: 3 },
 			extraction: { attempts: 2, accepted: 1, fallbackEvidence: 1, fallbackSavings: 0, fallbackError: 0 },
 		}), "utf8");
-		assert.deepEqual(loadProviderCacheTelemetryFile(path), { requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalCost: 0 });
-		saveProviderCacheTelemetryDelta(path, { requests: 1, input: 100, output: 20, cacheRead: 70, cacheWrite: 10, totalCost: 0.01 });
-		saveProviderCacheTelemetryDelta(path, { requests: 1, input: 50, output: 5, cacheRead: 40, cacheWrite: 0, totalCost: 0.0025 });
+		assert.deepEqual(loadStatsSnapshot(path).cache, { requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalCost: 0 });
+		saveStatsDeltas(path, EMPTY_SAVINGS, EMPTY_EXTRACTION_TELEMETRY, { requests: 1, input: 100, output: 20, cacheRead: 70, cacheWrite: 10, totalCost: 0.01 });
+		saveStatsDeltas(path, EMPTY_SAVINGS, EMPTY_EXTRACTION_TELEMETRY, { requests: 1, input: 50, output: 5, cacheRead: 40, cacheWrite: 0, totalCost: 0.0025 });
 		assert.deepEqual(loadStatsSnapshot(path), {
 			savings: { skills: 10, tools: 2, output: 3 },
 			extraction: { attempts: 2, accepted: 1, fallbackEvidence: 1, fallbackSavings: 0, fallbackError: 0 },
 			cache: { requests: 2, input: 150, output: 25, cacheRead: 110, cacheWrite: 10, totalCost: 0.0125 },
 		});
 		assert.equal((JSON.parse(readFileSync(path, "utf8")) as { version: number }).version, 3);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a full history makes room for the skill just used and drops the weakest older one", () => {
+	const dir = tempDir();
+	try {
+		const path = join(dir, "usage.json");
+		saveUsageDelta(path, { strong: { count: 9, lastUsed: 100 }, weak: { count: 2, lastUsed: 100 } });
+		const saved = saveUsageDelta(path, { fresh: { count: 1, lastUsed: 200 } }, { maxEntries: 2, staleDays: 0 });
+		assert.deepEqual(Object.keys(saved).sort(), ["fresh", "strong"]);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a bare legacy savings file is not read as provider tokens", () => {
+	const dir = tempDir();
+	try {
+		const path = join(dir, "stats.json");
+		writeFileSync(path, JSON.stringify({ skills: 5, tools: 0, output: 3 }));
+		const { savings, cache } = saveStatsDeltas(path, { skills: 1, tools: 0, output: 0 }, EMPTY_EXTRACTION_TELEMETRY);
+		assert.deepEqual(savings, { skills: 6, tools: 0, output: 3 });
+		assert.equal(cache.output, 0);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -612,6 +716,66 @@ test("archive cleanup uses each archive lease instead of the current project's T
 		assert.ok(id);
 		assert.equal(cleanupTemporaryOutputs({ directory: dir, now: 2 * 60 * 60 * 1_000, ttlMs: 60 * 60 * 1_000 }), 0);
 		assert.equal(resolveTemporaryOutput(id, { directory: dir, now: 2 * 60 * 60 * 1_000, ttlMs: 60 * 60 * 1_000 }), "long-lived output");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("cleanup takes what a killed process stranded and never locks a fresh archive", (t) => {
+	const dir = tempDir();
+	try {
+		const now = 10 * DEFAULT_OUTPUT_ARCHIVE_TTL_MS, pid = deadPid();
+		const fresh = saveTemporaryOutput("still leased", { directory: dir, now });
+		assert.ok(fresh);
+		const orphan = (letter: string) => join(dir, `${letter.repeat(43)}.meta.json`);
+		writeFileSync(orphan("A"), JSON.stringify({ version: 1, expiresAt: now - 1 }));
+		writeFileSync(orphan("B"), JSON.stringify({ version: 1, expiresAt: now + 60_000 })); // its payload may be about to land
+		writeFileSync(orphan("C"), "{");
+		writeFileSync(`${orphan("D")}.lock`, `${pid}:1:abc123:${lockHost(dir)}`);
+		const stranded = [`.${pid}-${"a".repeat(24)}.tmp`, `.${pid}-1797894529858-7bjuyb3k809.tmp`, `${"E".repeat(43)}.meta.json.lock.${pid}-${"b".repeat(24)}.tmp`];
+		const recent = `.${pid}-${"f".repeat(24)}.tmp`; // its writer may be alive in another container
+		const kept = [`.${process.pid}-${"c".repeat(24)}.tmp`, "notes.tmp", `.${pid}-notes.tmp`, `notes.txt.lock.${pid}-${"b".repeat(24)}.tmp`];
+		const old = new Date(Date.now() - 2 * 60 * 60_000);
+		for (const name of [...stranded, ...kept, recent]) {
+			writeFileSync(join(dir, name), "content");
+			if (name !== recent) utimesSync(join(dir, name), old, old);
+		}
+		kept.push(recent);
+		const locks: string[] = [];
+		const link = fs.linkSync;
+		const spy = t.mock.method(fs, "linkSync", (from: Parameters<typeof link>[0], to: Parameters<typeof link>[1]) => { locks.push(String(to)); return link(from, to); });
+		syncBuiltinESMExports();
+		try { assert.equal(cleanupTemporaryOutputs({ directory: dir, now }), 0); }
+		finally { spy.mock.restore(); syncBuiltinESMExports(); }
+		assert.ok(locks.every((path) => !path.includes(fresh.slice(4)) && !path.includes("B".repeat(43))), "a fresh lease is read without a lock");
+		const digest = fresh.slice(4);
+		assert.deepEqual(readdirSync(dir).sort(), [`${digest}.txt`, `${digest}.meta.json`, `${"B".repeat(43)}.meta.json`, `${"C".repeat(43)}.meta.json`, ...kept].sort());
+		assert.equal(resolveTemporaryOutput(fresh, { directory: dir, now }), "still leased");
+		writeFileSync(join(dir, stranded[1]!), "content");
+		utimesSync(join(dir, stranded[1]!), old, old);
+		removeAbandonedTemporaries(dir);
+		removeAbandonedTemporaries(join(dir, "missing"));
+		assert.equal(existsSync(join(dir, stranded[1]!)), false);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("cleanup keeps an archive renewed while it waited for the lock", (t) => {
+	const dir = tempDir();
+	try {
+		const id = saveTemporaryOutput("renewed output", { directory: dir, now: 1_000, ttlMs: 1_000 });
+		assert.ok(id);
+		const lease = join(dir, `${id.slice(4)}.meta.json`);
+		const link = fs.linkSync;
+		const spy = t.mock.method(fs, "linkSync", (from: Parameters<typeof link>[0], to: Parameters<typeof link>[1]) => {
+			writeFileSync(lease, JSON.stringify({ version: 1, expiresAt: 60_000 }));
+			return link(from, to);
+		});
+		syncBuiltinESMExports();
+		try { assert.equal(cleanupTemporaryOutputs({ directory: dir, now: 5_000 }), 0); }
+		finally { spy.mock.restore(); syncBuiltinESMExports(); }
+		assert.equal(resolveTemporaryOutput(id, { directory: dir, now: 5_000 }), "renewed output");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

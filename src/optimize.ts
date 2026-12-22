@@ -631,6 +631,7 @@ export function optimizePayload<T>(
     };
   }
 
+  const base = next;
   let addedPrefetchChars = 0;
   let injectedSkills: string[] = [];
   const prefetchPlan = tagMetadata ? undefined : planSkillPrefetch(catalogSkills, extractRequestQuery(normalizeRequest(payload)), {
@@ -663,7 +664,14 @@ export function optimizePayload<T>(
     }
   }
 
-  const removedChars = -serializedTextDelta(payload, next);
+  let removedChars = -serializedTextDelta(payload, next);
+  if (next !== base && !(removedChars > 0)) {
+    // Drop an overlay that costs more than the base saves. The query must not change the stable base.
+    next = base;
+    addedPrefetchChars = 0;
+    injectedSkills = [];
+    removedChars = -serializedTextDelta(payload, next);
+  }
   if (!Number.isFinite(removedChars) || !Number.isFinite(addedPrefetchChars) || removedChars <= 0) {
     return {
       next: payload,

@@ -2,6 +2,19 @@
 
 All notable changes are documented here.
 
+## 3.4.0 - 2026-12-22
+
+- Target Pi 1.11.0.
+- Keep every tool the model has already seen. A tool withdrawn after its first use in a session could not be found again once that session was resumed. Only tools never shown are deferred now, which also changes the tool list less often. Tools enabled in `defaultTools` are never deferred, and moving to another branch follows that branch's tools. Calling a deferred tool directly names the search that loads it.
+- Recover a lock left by a killed Pi. It stopped usage and statistics from being saved, without a notice, and paused every open Pi for a quarter of a second at each attempt. Status now reports statistics that cannot be saved.
+- Remove expiry records and temporary files left by killed processes. Session start no longer takes a lock for every saved output.
+- Say where to continue when `retrieve_output` stops at its line limit.
+- Keep errors printed in colour, and Pi's own "more lines" notice, when shortening output.
+- Without init, keep the skill index stable across requests in small libraries. It could switch back to the full catalog depending on the question.
+- Never defer Persona and Mind control tools, or any tool of a delegated worker. Find protected tools that are not active yet.
+- Count a skill named in a `/skill:` turn, not the skills its instructions mention. Reopening, navigating or compacting a session no longer counts old mentions again, and a full history keeps the skill just used.
+- Expand a leading `~` in `PI_CODING_AGENT_DIR`, as Pi does.
+
 ## 3.3.0 - 2026-12-20
 
 - Give distinctive source terms more weight on long requests. Preserve explicit name lookup and let the model judge the alternatives when text evidence is weak.

@@ -10,8 +10,6 @@ import {
 	pruneUsageStats,
 	recordSkillUsage,
 	scoreSkillUsage,
-	selectUsageRecordSkills,
-	usageRecordSignature,
 } from "../src/usage.ts";
 
 test("usage records preserve prototype-colliding skill names without inherited counts", () => {
@@ -63,8 +61,7 @@ test("usage evidence is stable across provider loops and distinct per event", ()
 	assert.deepEqual(collectSkillUsageEvidence(messages, ["alpha"]), first);
 	assert.equal(first.length, 2);
 	assert.equal(new Set(first.map((entry) => entry.key)).size, 2);
-	assert.deepEqual(selectUsageRecordSkills(payload, ["alpha", "beta"]), ["alpha"]);
-	assert.equal(usageRecordSignature(payload, ["alpha"]), usageRecordSignature(payload, ["alpha"]));
+	assert.deepEqual([...new Set(collectSkillUsageEvidence(payload, ["alpha", "beta"]).map(({ name }) => name))], ["alpha"]);
 });
 
 test("usage evidence recognizes native Pi skill activations, not catalog text, notices, acknowledgments, or searches", () => {

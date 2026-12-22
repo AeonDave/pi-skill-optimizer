@@ -79,6 +79,7 @@ test("real Pi loader exposes live init without a footer, cancels a pending strea
 		const registered = runner.getAllRegisteredTools();
 		let active = registered.map(({ definition }) => definition.name);
 		runner.bindCore({
+			getSettings: () => ({}),
 			getAllTools: () => registered.map(({ definition, sourceInfo }) => ({ ...definition, sourceInfo })),
 			getActiveTools: () => [...active], setActiveTools: (names: string[]) => { active = [...names]; },
 			getCommands: () => [], appendEntry: (type: string, data: unknown) => { session.appendCustomEntry(type, data); },

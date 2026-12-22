@@ -24,6 +24,8 @@ export const CORE_TOOLS = new Set(
 		"glob", "grep", "ls", "find", "todo", "todowrite", "todoread",
 		"subagent", "fork", "task", "mcp", "skill", "exitplanmode", "enterplanmode",
 		"webfetch", "websearch", "askuserquestion", "powershell", "tool_search",
+		// pi-persona and Mind describe these in their own prompt sections.
+		"delegate", "council", "flow", "intercom", "contact_supervisor", "contact_peer", "exocom_answer", "exocom_name", "agent_name", "memory", "backlog",
 	].map((name) => name.toLowerCase()),
 );
 
@@ -33,6 +35,8 @@ export type ToolSearchField = "name" | "description" | "schemaName" | "schemaTex
 export interface ToolDiscoveryBuildOptions {
 	/** Case-insensitive exact names or prefixes that must always remain active. */
 	protect?: readonly string[];
+	/** Tools found inactive by a search. Even a protected name must then stay searchable. */
+	inactive?: ReadonlySet<string>;
 }
 
 export interface ToolTermIndex {
@@ -303,7 +307,7 @@ export function buildToolDiscoveryCatalog(
 		if (seenNames.has(definition.name)) return;
 		seenNames.add(definition.name);
 		const schema = schemaFields(definition);
-		const alwaysActive = CORE_TOOLS.has(canonical) || matchesAny(canonical, protect);
+		const alwaysActive = !options.inactive?.has(definition.name) && (CORE_TOOLS.has(canonical) || matchesAny(canonical, protect));
 		entries.push(Object.freeze({
 			name: definition.name,
 			canonicalName: canonical,

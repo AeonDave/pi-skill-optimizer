@@ -83,6 +83,7 @@ function createRuntime(options: RuntimeOptions = {}) {
 			return () => {};
 		},
 		getCommands() { return []; },
+		getSettings() { return {}; },
 		getAllTools() { return [...allTools.values()]; },
 		getActiveTools() { return [...activeTools]; },
 		setActiveTools(names: string[]) {
@@ -231,7 +232,7 @@ test("tool selection replans at each human prompt while search activation is add
 
 		await beforePrompt(runtime, "Run Playwright browser accessibility tests.");
 		assert.ok(runtime.activeTools.has("browser_accessibility"));
-		assert.ok(!runtime.activeTools.has("database_query"));
+		assert.ok(runtime.activeTools.has("database_query"), "Pi would record a withdrawal and never offer the tool again");
 		assert.ok(!runtime.activeTools.has("admin_console"));
 
 		const search = await executeTool(runtime, "optimizer_tool_search", { query: "PostgreSQL migration rollback" });
@@ -353,6 +354,113 @@ test("external persona narrowing after optimizer planning resets its permission 
 	} finally {
 		runtime.dispose();
 	}
+});
+
+test("an inactive tool with a protected name can still be found and activated", async () => {
+	const runtime = createRuntime({ initialTools: [{ name: "webfetch", description: "Fetch a web page", exposure: "deferred" }] });
+	try {
+		await beforePrompt(runtime, "");
+		assert.ok(!runtime.activeTools.has("webfetch"));
+		const response = await executeTool(runtime, "optimizer_tool_search", { query: "webfetch" });
+		assert.deepEqual((response as { details: { activated: string[] } }).details.activated, ["webfetch"]);
+		assert.ok(runtime.activeTools.has("webfetch"));
+	} finally { runtime.dispose(); }
+});
+
+test("activating a protected result does not break the next page of the same search", async () => {
+	const runtime = createRuntime({ config: { toolSearchPageSize: 1 }, initialTools: [
+		{ name: "webfetch", description: "Remote page reader", exposure: "deferred" },
+		{ name: "websearch", description: "Remote page finder", exposure: "deferred" },
+	] });
+	const search = async (cursor?: string) => JSON.parse(((await executeTool(runtime, "optimizer_tool_search", { query: "remote page", ...(cursor ? { cursor } : {}) })) as { content: Array<{ text: string }> }).content[0]!.text) as { results: Array<{ name: string }>; activated: string[]; nextCursor?: string };
+	try {
+		await beforePrompt(runtime, "");
+		const first = await search();
+		assert.equal(first.activated.length, 1);
+		assert.ok(first.nextCursor);
+		const second = await search(first.nextCursor);
+		assert.deepEqual([first.results[0]!.name, second.results[0]!.name].sort(), ["webfetch", "websearch"]);
+	} finally { runtime.dispose(); }
+});
+
+test("a recovered window that stops before the end says where to continue", async () => {
+	const runtime = createRuntime();
+	try {
+		await runtime.fire("session_start", {});
+		const lines = Array.from({ length: 450 }, (_, index) => `ordinary progress entry number ${index + 1}`);
+		const [reduced] = await runtime.fire("tool_result", { toolName: "bash", input: { command: "build" }, content: [{ type: "text", text: lines.join("\n") }], isError: false });
+		const id = /full=(sko:[A-Za-z0-9_-]{43})/.exec((reduced as { content: Array<{ text: string }> }).content[0]!.text)?.[1];
+		assert.ok(id);
+		const seen: string[] = [];
+		let startLine: number | undefined;
+		for (let page = 0; page < 5; page++) {
+			const { content } = await executeTool(runtime, "retrieve_output", { id, ...(startLine ? { startLine } : {}) }) as { content: Array<{ text: string }> };
+			seen.push(content[0]!.text);
+			const next = /startLine=(\d+)/.exec(content[1]?.text ?? "")?.[1];
+			if (!next) { assert.equal(content.length, 1); break; }
+			assert.match(content[1]!.text, /of 450/);
+			startLine = Number(next);
+		}
+		assert.equal(seen.length, 3);
+		assert.equal(seen.join(""), lines.join("\n"));
+	} finally { runtime.dispose(); }
+});
+
+test("status reads what other sessions saved and says when statistics cannot be written", async () => {
+	const runtime = createRuntime();
+	const stats = (requests: number) => JSON.stringify({ version: 3, lifetime: { skills: 0, tools: 0, output: 0 }, cache: { requests } });
+	try {
+		await runtime.fire("session_start", {});
+		writeFileSync(getStatsPath(), stats(1));
+		await runtime.command();
+		assert.match(runtime.notifications.at(-1)!, /cache lifetime: requests 1,/);
+		writeFileSync(getStatsPath(), stats(7));
+		await runtime.command();
+		assert.match(runtime.notifications.at(-1)!, /cache lifetime: requests 7,/);
+		assert.doesNotMatch(runtime.notifications.at(-1)!, /not saved/);
+		writeFileSync(`${getStatsPath()}.lock`, "unreadable owner");
+		await runtime.fire("message_end", { message: { role: "assistant", responseId: "one", usage: { input: 1, output: 1 } } });
+		await runtime.command();
+		assert.match(runtime.notifications.at(-1)!, /requests 8,/);
+		assert.match(runtime.notifications.at(-1)!, /not saved: .*stats\.json\.lock/);
+		rmSync(`${getStatsPath()}.lock`);
+		writeFileSync(getStatsPath(), "{");
+		await runtime.command();
+		assert.match(runtime.notifications.at(-1)!, /statistics:/);
+		writeFileSync(getStatsPath(), stats(9));
+		await runtime.command();
+		assert.match(runtime.notifications.at(-1)!, /requests 10,/);
+		writeFileSync(getStatsPath(), "{");
+		await runtime.command();
+		assert.match(runtime.notifications.at(-1)!, /statistics:/, "nothing is pending, but the file cannot be read");
+		writeFileSync(getStatsPath(), stats(9));
+		await runtime.command();
+		assert.doesNotMatch(runtime.notifications.at(-1)!, /statistics:/, "a repaired file needs no warning");
+	} finally { runtime.dispose(); }
+});
+
+test("a skill counts once for each message that names it, when Pi delivers the message", async () => {
+	const skills = [modelSkill("typescript"), modelSkill("database")];
+	const runtime = createRuntime({ skills });
+	const user = (content: string) => ({ role: "user", content, timestamp: 1 });
+	const counts = async () => {
+		await runtime.command();
+		if (!existsSync(getGlobalUsagePath())) return {};
+		const stored = JSON.parse(readFileSync(getGlobalUsagePath(), "utf8")).skills as Record<string, { count: number }>;
+		return Object.fromEntries(Object.entries(stored).map(([name, { count }]) => [name, count]));
+	};
+	try {
+		await runtime.fire("session_start", {});
+		await runtime.fire("before_agent_start", { messageType: "custom", systemPromptOptions: { sections: {}, skills } });
+		await runtime.fire("context_with_system", { messages: [user("Use typescript here")] });
+		assert.deepEqual(await counts(), {}, "history replayed by a reopened, moved or compacted session is not new");
+		for (const text of ["Use database", "Use typescript, only typescript", "Use typescript, only typescript"]) await runtime.fire("message_end", { message: user(text) });
+		assert.deepEqual(await counts(), { database: 1, typescript: 2 }, "repeating a request is new evidence");
+		process.env.PI_SKILL_OPTIMIZER_DISABLE = "true";
+		await runtime.fire("message_end", { message: user("Use database") });
+		delete process.env.PI_SKILL_OPTIMIZER_DISABLE;
+		assert.equal((await counts()).database, 1);
+	} finally { runtime.dispose(); }
 });
 
 test("history artifact handles stay retrievable across repeated contexts at the admission cap", async () => {
@@ -829,7 +937,7 @@ test("tool configuration refreshes per human turn and disable restores only the 
 
 		runtime.writeConfig({ toolPrefetchMax: 1, alwaysTools: [] });
 		await beforePrompt(runtime, "Review the PostgreSQL migration.");
-		assert.ok(!runtime.activeTools.has("browser_accessibility"));
+		assert.ok(runtime.activeTools.has("browser_accessibility"), "the model has already seen it");
 
 		process.env.PI_SKILL_OPTIMIZER_DISABLE = "true";
 		await beforePrompt(runtime, "Do not change the active tool policy.");

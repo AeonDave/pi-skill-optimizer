@@ -93,7 +93,7 @@ export function normalizeProviderCacheTelemetry(value: unknown): ProviderCacheTe
 	const outer = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 	const source = outer.cache && typeof outer.cache === "object" && !Array.isArray(outer.cache)
 		? outer.cache as Record<string, unknown>
-		: outer;
+		: "requests" in outer ? outer : {}; // a bare savings object also has an "output" count
 	return {
 		requests: nonNeg(source.requests),
 		input: nonNeg(source.input),
@@ -118,14 +118,6 @@ export function addSavings(a: SavingsByArea, b: SavingsByArea): SavingsByArea {
 	return { skills: a.skills + b.skills, tools: a.tools + b.tools, output: a.output + b.output };
 }
 
-export function subtractSavings(a: SavingsByArea, b: SavingsByArea): SavingsByArea {
-	return {
-		skills: Math.max(0, a.skills - b.skills),
-		tools: Math.max(0, a.tools - b.tools),
-		output: Math.max(0, a.output - b.output),
-	};
-}
-
 export function totalSavings(savings: SavingsByArea): number {
 	return savings.skills + savings.tools + savings.output;
 }
@@ -148,27 +140,6 @@ export function addProviderCacheTelemetry(a: ProviderCacheTelemetry, b: Provider
 		cacheRead: a.cacheRead + b.cacheRead,
 		cacheWrite: a.cacheWrite + b.cacheWrite,
 		totalCost: a.totalCost + b.totalCost,
-	};
-}
-
-export function subtractExtractionTelemetry(a: ExtractionTelemetry, b: ExtractionTelemetry): ExtractionTelemetry {
-	return {
-		attempts: Math.max(0, a.attempts - b.attempts),
-		accepted: Math.max(0, a.accepted - b.accepted),
-		fallbackEvidence: Math.max(0, a.fallbackEvidence - b.fallbackEvidence),
-		fallbackSavings: Math.max(0, a.fallbackSavings - b.fallbackSavings),
-		fallbackError: Math.max(0, a.fallbackError - b.fallbackError),
-	};
-}
-
-export function subtractProviderCacheTelemetry(a: ProviderCacheTelemetry, b: ProviderCacheTelemetry): ProviderCacheTelemetry {
-	return {
-		requests: Math.max(0, a.requests - b.requests),
-		input: Math.max(0, a.input - b.input),
-		output: Math.max(0, a.output - b.output),
-		cacheRead: Math.max(0, a.cacheRead - b.cacheRead),
-		cacheWrite: Math.max(0, a.cacheWrite - b.cacheWrite),
-		totalCost: Math.max(0, a.totalCost - b.totalCost),
 	};
 }
 

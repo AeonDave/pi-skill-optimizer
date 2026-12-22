@@ -464,3 +464,18 @@ test("a second pass over reduced output never grows and keeps counters canonical
 		assert.ok(Number(counter.exec(marker)![1]) <= 5_000);
 	}
 });
+
+test("terminal colours cannot hide a diagnostic from either reduction", () => {
+	const red = "\u001b[31m", bold = "\u001b[1m", reset = "\u001b[0m";
+	const diagnostics = [`${red}ERROR${reset}: bad input`, `${red}FAILED${reset} tests/test_a.py`, `${bold}error${reset}${bold}: could not compile${reset}`,
+		`${red}TypeError${reset}: x is not a function`, "[120 more lines in file. Use offset=81 to continue.]"];
+	assert.deepEqual(protectedEvidenceLines(diagnostics.join("\n")), diagnostics, "the original bytes are kept");
+	for (const line of diagnostics) {
+		const lines = Array.from({ length: 900 }, (_, index) => `ordinary progress entry number ${index}`);
+		lines[450] = line;
+		const original = lines.join("\n");
+		assert.ok(reduceOutput(original).text.split("\n").includes(line), line);
+		assert.equal(validateExtractedOutput(original, lines.slice(0, 5).join("\n")).rejectionReason, "missing-protected-evidence");
+	}
+	assert.deepEqual(protectedEvidenceLines(`${red}all good${reset}`), []);
+});

@@ -1,5 +1,5 @@
 import { statSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { dirname, isAbsolute } from "node:path";
 import type { BeforeAgentStartEvent, ContextWithSystemEvent, ExtensionAPI, ExtensionCommandContext, ExtensionContext, Skill as PiSkill } from "@earendil-works/pi-coding-agent";
 import { getCurrentSystemMessage, type UserMessage } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
@@ -60,12 +60,12 @@ import {
 	loadUsageFile,
 	pruneUsageFile,
 	readStoredProfile,
+	removeAbandonedTemporaries,
 	resolveTemporaryOutput,
 	saveStatsDeltas,
 	saveTemporaryOutput,
 	saveUsageDelta,
 	writeProfileFiles,
-	type SavedStats,
 	type StoredProfile,
 } from "./persistence.ts";
 import {
@@ -363,6 +363,9 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 	let lastObservedActiveNames: ReadonlySet<string> | undefined;
 	let externallyNarrowed = false;
 	const deactivatedToolNames = new Set<string>();
+	const searchableToolNames = new Set<string>();
+	// In-process workers carry this marker only while the extension loads.
+	const delegatedWorker = process.env.PI_PERSONA_LEG === "1";
 	const retainedToolNames = new Set<string>();
 	let latestPrompt = "";
 	let lastSelected: string[] = [];
@@ -388,7 +391,6 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 	let hasStatus = false;
 	let lastStatusText: string | undefined;
 	const usedTools = new Set<string>();
-	const seenEvidence = new Set<string>();
 	const seenProviderMessages = new Set<string>();
 	const historyArtifacts = new Map<string, HistoryArtifact>();
 	const shownInitNoticeKeys = new Set<string>();
@@ -441,7 +443,7 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 	let sessionCache: ProviderCacheTelemetry = { ...EMPTY_PROVIDER_CACHE_TELEMETRY };
 	const pendingStats = new Map<string, PendingStats>();
 	const pendingUsage = new Map<string, SkillUsageStats>();
-	const statsBase = new Map<string, SavedStats>();
+	let statsError: string | undefined;
 	let lastFlushAt = 0;
 	type InitOperation = { controller: AbortController; startedAt: number; progress?: InitProgress };
 	let catalogLoadedAt = Number.POSITIVE_INFINITY;
@@ -605,25 +607,6 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		}
 	};
 
-	const ensureStatsBase = (): { path: string; base: SavedStats } => {
-		const path = getStatsPath();
-		let base = statsBase.get(path);
-		if (!base) {
-			try {
-				base = loadStatsSnapshot(path);
-				statsBase.set(path, base);
-			} catch {
-				base = {
-					savings: { ...EMPTY_SAVINGS },
-					extraction: { ...EMPTY_EXTRACTION_TELEMETRY },
-					cache: { ...EMPTY_PROVIDER_CACHE_TELEMETRY },
-				};
-				statsBase.set(path, base);
-			}
-		}
-		return { path, base };
-	};
-
 	const addPending = (
 		path: string,
 		savings: SavingsByArea = EMPTY_SAVINGS,
@@ -641,10 +624,12 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 	const flushStats = (): void => {
 		for (const [path, delta] of pendingStats) {
 			try {
-				statsBase.set(path, saveStatsDeltas(path, delta.savings, delta.extraction, delta.cache));
+				saveStatsDeltas(path, delta.savings, delta.extraction, delta.cache);
 				pendingStats.delete(path);
-			} catch {
-				// Keep the complete delta for the next flush.
+				statsError = undefined;
+			} catch (error) {
+				// Keep the complete delta for the next flush. Status reports a lasting failure.
+				statsError = (error as Error).message;
 			}
 		}
 	};
@@ -773,14 +758,29 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		return { allTools, activeNames };
 	};
 
+	/** Pi does not restore an opt-in tool on resume, so never defer one the operator turned on. */
+	const defaultToolNames = (): ReadonlySet<string> => {
+		const configured: unknown = pi.getSettings().defaultTools;
+		const names = new Set<string>();
+		for (const entry of Array.isArray(configured) ? configured : []) {
+			if (typeof entry !== "string") continue;
+			if (entry.startsWith("-")) names.delete(entry.slice(1));
+			else names.add(entry.replace(/^\+/, ""));
+		}
+		return names;
+	};
+
 	const buildActiveToolCatalog = (state: RuntimeSnapshot, includeExtensionDeferred: boolean): ToolDiscoveryCatalog => {
 		const { allTools, activeNames } = updatePermittedTools(state);
+		// A result stays a candidate once its own search activated it, or the next page's cursor would break.
+		if (includeExtensionDeferred) for (const { name } of allTools) if (!activeNames.has(name)) searchableToolNames.add(name);
 		return buildToolDiscoveryCatalog(allTools.filter((tool) =>
 			!isHostHiddenTool(tool)
 				&& (permittedToolNames?.has(tool.name)
 				|| (includeExtensionDeferred && canDiscoverSearchableTools(activeNames) && isExtensionSearchableTool(tool))),
 		), {
 			protect: [...PROTECTED_RUNTIME_TOOLS, ...NATIVE_MCP_TOOLS, "codemode", ...state.config.alwaysTools],
+			...(includeExtensionDeferred ? { inactive: searchableToolNames } : {}),
 		});
 	};
 
@@ -877,6 +877,9 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		promptSnippet: "Search and activate additional tools on demand",
 		parameters: TOOL_SEARCH_PARAMS,
 		exposure: "model-only",
+		directCallError: (name) => deactivatedToolNames.has(name)
+			? `Tool ${name} is not loaded. Call optimizer_tool_search with query "${name}", then call it again.`
+			: undefined,
 		async execute(_id, params, _signal, _update, ctx) {
 			if (!params.query.trim()) throw new TypeError("query must not be empty");
 			const state = ensureSnapshot(ctx);
@@ -905,10 +908,9 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		promptSnippet: "Retrieve exact content hidden behind an output handle",
 		parameters: RETRIEVE_OUTPUT_PARAMS,
 		exposure: "model-only",
-		async execute(_id, params, _signal, _update, ctx) {
-			const output = getOutputConfig(getRuntimeConfig(ctx));
+		async execute(_id, params) {
 			const archived = params.id.startsWith("sko:")
-				? resolveTemporaryOutput(params.id, { ttlMs: output.archiveTtlMs })
+				? resolveTemporaryOutput(params.id)
 				: historyArtifacts.get(params.id)?.text;
 			if (archived === undefined) {
 				throw new Error(`Unknown or expired output handle: ${params.id}`);
@@ -917,6 +919,9 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 			const content = [{ type: "text" as const, text: recovered.text }];
 			if (recovered.nextChar !== undefined) {
 				content.push({ type: "text", text: `[More in this line window: repeat retrieve_output with the same arguments and startChar=${recovered.nextChar}]` });
+			} else if (recovered.lineCount > 0 && recovered.startLine + recovered.lineCount <= recovered.totalLines) {
+				const next = recovered.startLine + recovered.lineCount;
+				content.push({ type: "text", text: `[Lines ${recovered.startLine}-${next - 1} of ${recovered.totalLines}. Continue with startLine=${next}]` });
 			}
 			return {
 				content,
@@ -934,13 +939,14 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 
 	const initializeToolSelection = (state: RuntimeSnapshot, query: string): void => {
 		const current = pi.getActiveTools();
-		// In codemode, deactivating a direct tool also takes it out of the callable API.
-		if (!current.includes("optimizer_tool_search") || isToolDeclarationHidden("optimizer_tool_search") || current.includes("codemode")) {
+		// In codemode, deactivating a direct tool also takes it out of the callable API. A saved
+		// Persona worker continues only with the same tools, whatever its next task says.
+		if (delegatedWorker || !current.includes("optimizer_tool_search") || isToolDeclarationHidden("optimizer_tool_search") || current.includes("codemode")) {
 			restorePermittedTools();
 			return;
 		}
 		const catalog = buildActiveToolCatalog(state, false);
-		const retained = new Set([...usedTools, ...retainedToolNames]);
+		const retained = new Set([...usedTools, ...retainedToolNames, ...defaultToolNames()]);
 		const plan = planToolActivation(catalog, query, {
 			topK: state.config.toolPrefetchMax,
 			usedNames: retained,
@@ -1268,6 +1274,37 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		return failedChanged.length ? undefined : { ...summary, usageRemoved };
 	};
 
+	/** Pi has restored the tools of this branch. Learn from it what the model has already seen. */
+	const resetToolSelection = (ctx: ExtensionContext): void => {
+		permittedToolNames = undefined;
+		lastObservedActiveNames = undefined;
+		externallyNarrowed = false;
+		deactivatedToolNames.clear();
+		retainedToolNames.clear();
+		searchableToolNames.clear();
+		usedTools.clear();
+		for (const entry of ctx.sessionManager.getBranch()) {
+			const message = (entry as { message?: { role?: unknown; toolName?: unknown; toolsAdded?: Array<{ name: string }> } }).message;
+			if (message?.role === "system") for (const tool of message.toolsAdded ?? []) retainedToolNames.add(tool.name);
+			if (
+				message?.role === "toolResult"
+				&& typeof message.toolName === "string"
+			) {
+				usedTools.add(message.toolName);
+			}
+		}
+	};
+	pi.on("session_tree", (_event, ctx) => {
+		// Before the first request a branch records no tools, and Pi keeps the current ones.
+		if (!ctx.sessionManager.getBranch().some((entry) => entry.type === "message" && entry.message.role === "system")) restorePermittedTools();
+		resetToolSelection(ctx);
+	});
+
+	const removeLeftovers = (ctx: ExtensionContext): void => {
+		cleanupTemporaryOutputs();
+		for (const path of Object.values(getProfilePaths(trustedProjectDir(ctx)))) removeAbandonedTemporaries(dirname(path));
+	};
+
 	pi.on("session_start", (_event, ctx) => {
 		catalogLoadedAt = Date.now();
 		outputWorkController.abort();
@@ -1289,36 +1326,21 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		clearSkillRegistry();
 		systemPromptOptions = undefined;
 		forcedProjection = undefined;
-		permittedToolNames = undefined;
-		lastObservedActiveNames = undefined;
-		externallyNarrowed = false;
-		deactivatedToolNames.clear();
-		retainedToolNames.clear();
+		resetToolSelection(ctx);
 		latestPrompt = "";
 		lastSelected = [];
 		lastRemovedChars = 0;
 		lastBudget = { usedChars: 0, requestedChars: 0, nameOnlyCount: 0 };
 		lastCatalogOutcome = undefined;
 		rtkPresence = undefined;
-		usedTools.clear();
-		for (const entry of ctx.sessionManager.getBranch()) {
-			const message = (entry as { message?: { role?: unknown; toolName?: unknown } }).message;
-			if (
-				message?.role === "toolResult"
-				&& typeof message.toolName === "string"
-			) {
-				usedTools.add(message.toolName);
-			}
-		}
-		seenEvidence.clear();
 		seenProviderMessages.clear();
 		historyArtifacts.clear();
 		sessionSaved = { ...EMPTY_SAVINGS };
 		sessionExtraction = { ...EMPTY_EXTRACTION_TELEMETRY };
 		sessionCache = { ...EMPTY_PROVIDER_CACHE_TELEMETRY };
 		lastFlushAt = 0;
-		const config = getRuntimeConfig(ctx, true);
-		cleanupTemporaryOutputs({ ttlMs: getOutputConfig(config).archiveTtlMs });
+		getRuntimeConfig(ctx, true);
+		removeLeftovers(ctx);
 		try {
 			const created = ensureGlobalConfigTemplate();
 			if (created) ctx.ui.notify(`skill-optimizer: wrote default config to ${created}`, "info");
@@ -1382,6 +1404,8 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		const activeNames = new Set(pi.getActiveTools());
 		observeExternalToolSelection(activeNames);
 		if (activeNames.has("codemode") || isToolDeclarationHidden("optimizer_tool_search")) restorePermittedTools();
+		// Pi records a withdrawn declaration and honors it on resume. Defer only undeclared tools.
+		for (const name of pi.getActiveTools()) retainedToolNames.add(name);
 		// Pi has applied every before_agent_start handler's run-local options.
 		if (!systemPromptOptions || isOptimizerDisabled()) return;
 		const config = getRuntimeConfig(ctx);
@@ -1470,20 +1494,6 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		};
 		lastCatalogOutcome = forcedProjection ? { mode: "native", reason: "forced-projection-unconfirmed" } : transformed.catalogOutcome;
 		recordSkillSavings(forcedProjection ? 0 : transformed.removedChars);
-		if (turnSkills) {
-			const evidence = collectSkillUsageEvidence({ messages: history }, turnSkills.registry.skills.map((skill) => skill.name)).slice(-MAX_SEEN_EVIDENCE);
-			const names: string[] = [];
-			for (const item of evidence) {
-				if (seenEvidence.has(item.key)) continue;
-				seenEvidence.add(item.key);
-				names.push(item.name);
-				while (seenEvidence.size > MAX_SEEN_EVIDENCE) {
-					const oldest = seenEvidence.values().next().value as string | undefined;
-					if (oldest) seenEvidence.delete(oldest);
-				}
-			}
-			recordSkillUsage(ctx, names);
-		}
 		maybeFlush(ctx);
 		updateStatus(ctx);
 		const messages = forced === undefined ? transformed.next.messages : history;
@@ -1508,8 +1518,12 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 				cost?: { total?: unknown };
 			};
 		};
-		if (message.role !== "assistant" || !message.usage) return;
 		if (isOptimizerDisabled()) return;
+		if (turnSkills) {
+			// Pi reports each message once, when it is delivered. Replayed history is never counted again.
+			recordSkillUsage(ctx, collectSkillUsageEvidence([event.message], turnSkills.registry.skills.map((skill) => skill.name)).map(({ name }) => name));
+		}
+		if (message.role !== "assistant" || !message.usage) return;
 		const config = getRuntimeConfig(ctx);
 		const provider =
 			typeof message.provider === "string" ? message.provider : ctx.model?.provider;
@@ -1603,7 +1617,7 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		systemPromptOptions = undefined;
 		forcedProjection = undefined;
 		maybeFlush(ctx, true);
-		cleanupTemporaryOutputs({ ttlMs: getOutputConfig(getRuntimeConfig(ctx)).archiveTtlMs });
+		removeLeftovers(ctx);
 		restorePermittedTools();
 		historyArtifacts.clear();
 		setSessionStatus(ctx, undefined);
@@ -1677,9 +1691,13 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 			const state = ensureSnapshot(ctx, true);
 			const readiness = getInitReadiness(state, skills);
 			maybeFlush(ctx, true);
-			const { path: statsPath, base } = ensureStatsBase();
-			const saved = addSavings(base.savings, pendingStats.get(statsPath)?.savings ?? EMPTY_SAVINGS);
-			const cache = addProviderCacheTelemetry(base.cache, pendingStats.get(statsPath)?.cache ?? EMPTY_PROVIDER_CACHE_TELEMETRY);
+			// Other sessions write here too, so read it now.
+			const pending = pendingStats.get(getStatsPath()) ?? emptyPendingStats();
+			let base = emptyPendingStats();
+			let statsProblem = statsError && `not saved: ${statsError}`;
+			try { base = loadStatsSnapshot(getStatsPath()); } catch (error) { statsProblem ??= `cannot be read: ${(error as Error).message}`; }
+			const saved = addSavings(base.savings, pending.savings);
+			const cache = addProviderCacheTelemetry(base.cache, pending.cache);
 			const eligible = new Set(skills.map((skill) => skill.name));
 			const prior = Object.keys(currentUsagePrior(state)).filter((name) => eligible.has(name)).slice(0, 8);
 			const history = Object.keys(state.usage);
@@ -1714,6 +1732,7 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 				`  cache lifetime: requests ${cache.requests}, input ${cache.input}, output ${cache.output}, read ${cache.cacheRead}, write ${cache.cacheWrite}, cost ${cache.totalCost.toFixed(4)}`,
 				`  saved session:  ${totalSavings(sessionSaved)} chars (~${approxK(totalSavings(sessionSaved))} tok)`,
 				`  saved lifetime: ${totalSavings(saved)} chars (~${approxK(totalSavings(saved))} tok)`,
+				...(statsProblem ? [`  statistics:     ${statsProblem}`] : []),
 				`  last request:   ${lastRemovedChars} chars; prefetch ${lastSelected.join(", ") || "none"}`,
 				`  config:         ${fileExists(configPaths.project) ? configPaths.project : configPaths.global}`,
 				`  profile files:  ${profilePaths.global}${profilePaths.project !== profilePaths.global && fileExists(profilePaths.project) ? `, ${profilePaths.project}` : ""}`,

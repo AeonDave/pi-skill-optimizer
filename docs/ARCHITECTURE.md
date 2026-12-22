@@ -41,11 +41,13 @@ and cancellation contracts.
 Without version-1 semantic catalog metadata, AUTO keeps the compatible, query-independent TSV index in the stable prompt prefix:
 
 ```xml
+<available_skills>
 <!--skill-optimizer:auto:v2-->
+<skill_resolver>For each need, load relevant names via skill_search.</skill_resolver>
 <skill_index format="tsv" columns="name,intent">
 skill-name\tShort routing intent
 </skill_index>
-<skill_resolver>Use skill_search to search, load, inspect resources, or request a location.</skill_resolver>
+</available_skills>
 ```
 
 The TSV index contains no filesystem paths and keeps every eligible name visible. With the same catalog, profile, and configuration, its bytes remain unchanged across requests. `catalogBudgetChars` is the request-global soft budget shared by compact indexes; intents yield first, but their all-name floor may exceed it. Existing profiles without current catalog metadata, including v5 profiles, remain on this path until the user explicitly runs `/skill-optimizer init`.
@@ -146,13 +148,10 @@ These legacy activation hints do not auto-select skills in semantic catalog mode
 
 ## Dynamic tools
 
-AUTO keeps protected and predicted tools active and defers other tools in its current selection to `optimizer_tool_search`. The model-only resolver ranks the catalog, pages results, and adds matching tools to Pi's active set. Core, configured, and previously used tools stay active. Weak or absent routing evidence keeps the permitted baseline. When codemode is active, AUTO skips proactive deferral to preserve the direct tools callable from scripts. If Pi withholds the optimizer resolver's model declaration, AUTO restores its own deferrals within the current host selection.
+AUTO keeps protected and predicted tools active and defers other tools in its current selection to `optimizer_tool_search`. The model-only resolver ranks the catalog, pages results, and adds matching tools to Pi's active set. Core, configured, and previously declared tools stay active: Pi records a withdrawn declaration in the session and would not offer that tool again after a resume. AUTO therefore defers only tools the current branch has never shown to the model, and none that you enabled in `defaultTools`. A direct call to a deferred tool names the search that loads it. Delegated Persona workers keep all their tools, which are part of their saved contract. Weak or absent routing evidence keeps the permitted baseline. When codemode is active, AUTO skips proactive deferral to preserve the direct tools callable from scripts. If Pi withholds the optimizer resolver's model declaration, AUTO restores its own deferrals within the current host selection.
 
-Tool owners supply the routing descriptions and parameter contracts. The offline measurement
-command attributes bytes to those declarations in captured provider requests. A trial on 19
-Pi and Persona tools cut 13,401 bytes by shortening descriptions and also removed guidance about
-argument selection and pagination. The trial measured dispatch with supplied calls. Model
-selection quality would require a separate evaluation. [Experiment](../BENCHMARK.md#pi-170-description-experiment)
+Tool owners supply the routing descriptions and parameter contracts. `npm run measure` attributes
+bytes to those declarations in a captured provider request.
 
 Schema routing inspects at most 96 object nodes, four nesting levels, 256 collection
 entries shared by arrays and properties, and 2,048 characters of evidence per tool.
@@ -163,7 +162,7 @@ tool names, descriptions and other bounded schema fields remain searchable.
 Enumerating the object's own keys still costs O(number of keys) in JavaScript.
 Property collections within budget keep their canonical key order.
 
-Selection is recalculated before each agent run. Used tools and explicit search activations stay active within the current baseline. The optimizer observes Pi's active set, including changes made by later run-start handlers. An external removal establishes a new baseline and stops discovery of previously inactive extension tools. Additive Pi activations are retained. An unchanged active set contains no evidence of a separate permission change. Host exclusions and call-time permission checks remain authoritative.
+Selection is recalculated before each agent run. Declared tools and explicit search activations stay active within the current baseline. The optimizer observes Pi's active set, including changes made by later run-start handlers. An external removal establishes a new baseline and stops discovery of previously inactive extension tools. Additive Pi activations are retained. An unchanged active set contains no evidence of a separate permission change. Host exclusions and call-time permission checks remain authoritative.
 
 Optimizer search can also reach extension tools registered with `deferred` or `codemode` exposure before an external narrowing. Native MCP tools stay under Pi's discovery and schema policy. The optimizer preserves active MCP tools and Pi's `tool_search`. Pi's native search can declare eligible deferred MCP tools, while codemode can find and call MCP schemas that Pi keeps out of provider declarations. Pi lists connecting MCP namespaces in the `codemode` section when available. Codemode waits when a script addresses a pending namespace. Optimizer search works without waiting for those connections.
 

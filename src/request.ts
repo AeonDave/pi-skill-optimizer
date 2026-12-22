@@ -1,5 +1,7 @@
 /** Provider-neutral conversation context used by ranking and usage tracking. */
 
+import { parseSkillBlock } from "@earendil-works/pi-coding-agent";
+
 export interface NormalizedMessage {
 	role: string;
 	text: string;
@@ -29,6 +31,13 @@ function withoutPrefetch(value: string): string {
 	if (!value.endsWith("\n</skill_prefetch>")) return value;
 	const start = value.lastIndexOf(PREFETCH_SEPARATOR);
 	return start > 0 && PREFETCH_FRAME.test(value.slice(start + PREFETCH_SEPARATOR.length)) ? value.slice(0, start) : value;
+}
+
+/** Pi expands `/skill:name request` to the whole skill. The human wrote only its name and the request. */
+function humanText(value: string): string {
+	const text = withoutPrefetch(value);
+	const skill = text.startsWith("<skill ") ? parseSkillBlock(text) : null;
+	return skill ? [skill.name, skill.userMessage].filter(Boolean).join("\n") : text;
 }
 
 const TEXT_MESSAGE_ROLES = new Set(["user", "assistant"]);
@@ -93,7 +102,7 @@ function collectToolCalls(record: Record<string, unknown>, used: Set<string>): v
 
 function appendText(value: string, text: string[], role: string | undefined): void {
 	if (role && TEXT_MESSAGE_ROLES.has(role) && value.trim() && !isInjectedContextText(value)) {
-		text.push(role === "user" ? withoutPrefetch(value) : value);
+		text.push(role === "user" ? humanText(value) : value);
 	}
 }
 

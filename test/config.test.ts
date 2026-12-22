@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -8,6 +8,7 @@ import {
   DEFAULT_CONFIG,
   defaultConfigJson,
   ensureGlobalConfigTemplate,
+  getAgentDir,
   getConfig,
   getOutputConfig,
   getUsageConfig,
@@ -124,4 +125,11 @@ test("global config template reports only an actual creation", () => {
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("a literal tilde in the agent directory means the home directory, as in Pi", () => {
+  assert.equal(getAgentDir({ PI_CODING_AGENT_DIR: "~/work-agent" }), join(homedir(), "work-agent"));
+  assert.equal(getAgentDir({ PI_CODING_AGENT_DIR: "~" }), homedir());
+  // Elsewhere a backslash is an ordinary character in a file name.
+  assert.equal(getAgentDir({ PI_CODING_AGENT_DIR: "~\\work-agent" }) === join(homedir(), "work-agent"), process.platform === "win32");
 });

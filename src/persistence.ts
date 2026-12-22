@@ -21,22 +21,24 @@ import {
 	realpathSync,
 	renameSync,
 	lstatSync,
+	readlinkSync,
 	unlinkSync,
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { hostname, tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
 import { EMPTY_PROFILE, mergeProfiles, normalizeProfile, type SkillOptimizerProfile } from "./profile.ts";
 import { addExtractionTelemetry, addProviderCacheTelemetry, addSavings, EMPTY_EXTRACTION_TELEMETRY, EMPTY_PROVIDER_CACHE_TELEMETRY, EMPTY_SAVINGS, normalizeExtractionTelemetry, normalizeProviderCacheTelemetry, normalizeStatsFile, toStatsFile, type ExtractionTelemetry, type ProviderCacheTelemetry, type SavingsByArea } from "./stats.ts";
 import { mergeUsageStats, normalizeUsageFile, pruneUsageStats, toUsageFile, type SkillUsageStats, type UsagePruneOptions } from "./usage.ts";
 
 const LOCK_WAIT_MS = 250;
+const LEFTOVER_MS = 60 * 60 * 1_000;
 const LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4));
 
 const OUTPUT_ARCHIVE_ID_PREFIX = "sko:";
 const OUTPUT_ARCHIVE_DIGEST_RE = /^[A-Za-z0-9_-]{43}$/;
-const OUTPUT_ARCHIVE_FILE_RE = /^([A-Za-z0-9_-]{43})\.txt$/;
+const OUTPUT_ARCHIVE_NAME_RE = /^([A-Za-z0-9_-]{43})\.(?:txt|meta\.json(?:\.lock)?)$/;
 const OUTPUT_ARCHIVE_NAMESPACE = "pi-skill-optimizer";
 const LEGACY_OUTPUT_ARCHIVE_TTL_MS = 7 * 24 * 60 * 60 * 1_000;
 const OUTPUT_ARCHIVE_METADATA_VERSION = 1;
@@ -128,6 +130,11 @@ function replaceAtomic(path: string, text: string | Buffer): string {
 	}
 }
 
+/** Windows refuses access to a file while another process is still deleting it. */
+function isBusy(error: unknown): boolean {
+	return process.platform === "win32" && ["EPERM", "EACCES", "EBUSY"].includes((error as NodeJS.ErrnoException).code ?? "");
+}
+
 function publishCompleteLock(lockPath: string, token: string): boolean {
 	let tempPath = "";
 	let fd: number | undefined;
@@ -150,7 +157,7 @@ function publishCompleteLock(lockPath: string, token: string): boolean {
 			linkSync(tempPath, lockPath);
 			return true;
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+			if ((error as NodeJS.ErrnoException).code === "EEXIST" || isBusy(error)) return false;
 			throw error;
 		}
 	} finally {
@@ -163,19 +170,104 @@ function publishCompleteLock(lockPath: string, token: string): boolean {
 	}
 }
 
+/** Where a PID has meaning. Containers can share a directory and a host name, but not their processes. */
+function processHost(): string {
+	try {
+		return process.platform === "linux" ? `${hostname()} ${readlinkSync("/proc/self/ns/pid")}` : hostname();
+	} catch {
+		return hostname();
+	}
+}
+
+function isLeftover(path: string): boolean {
+	const info = lstatSync(path, { throwIfNoEntry: false });
+	return info !== undefined && Date.now() - info.mtimeMs > LEFTOVER_MS;
+}
+
+/** Only ESRCH proves that a process has exited. */
+function isDead(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return false;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "ESRCH";
+	}
+}
+
+/** Locks from before 3.4 carry no host, so they must also be old. Any other content stays for manual recovery. */
+function isAbandonedLock(lockPath: string): boolean {
+	const owner = /^([1-9]\d*):\d+:[a-f0-9]+(?::(.+))?$/.exec(readBytes(lockPath)?.toString("utf8") ?? "");
+	if (!owner || !isDead(Number(owner[1]))) return false;
+	return owner[2] === undefined ? isLeftover(lockPath) : owner[2] === processHost();
+}
+
+/**
+ * Remove the lock of a killed process. Every contender publishes a unique marker before looking
+ * for others, so two can never proceed together, and the lock is read again under that claim:
+ * a successor's lock is never removed. A file in use is contention: the caller waits and retries.
+ */
+function recoverAbandonedLock(lockPath: string): boolean {
+	try {
+		return isAbandonedLock(lockPath) && removeAbandonedLock(lockPath);
+	} catch (error) {
+		if (isBusy(error)) return false;
+		throw error;
+	}
+}
+
+function removeAbandonedLock(lockPath: string): boolean {
+	const directory = dirname(lockPath);
+	const prefix = `${basename(lockPath)}.claim-`;
+	const marker = `${prefix}${process.pid}-${randomBytes(12).toString("hex")}`;
+	writeFileSync(join(directory, marker), "", { flag: "wx", mode: 0o600 });
+	try {
+		for (const name of readdirSync(directory)) {
+			if (name === marker || !name.startsWith(prefix)) continue;
+			const pid = /^(\d+)-[a-f0-9]{24}$/.exec(name.slice(prefix.length))?.[1];
+			// A claimant in another container looks dead from here. Only an old claim is certainly abandoned.
+			if (!pid || !isDead(Number(pid)) || !isLeftover(join(directory, name))) return false;
+			try { unlinkSync(join(directory, name)); } catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			}
+		}
+		if (!isAbandonedLock(lockPath)) return false;
+		unlinkSync(lockPath);
+		return true;
+	} finally {
+		try { unlinkSync(join(directory, marker)); } catch { /* removed with this process's other leftovers */ }
+	}
+}
+
+/** Exactly the names replaceAtomic, writeOutputArchive, publishCompleteLock and removeAbandonedLock give their files. */
+const TEMPORARY_FILE_RE = /^\.(\d+)-(?:\d{13}-[a-z0-9]+|[a-f0-9]{24})\.tmp$/;
+const LOCK_LEFTOVER_RE = /^(?:(?:stats|usage|profile)\.json|[A-Za-z0-9_-]{43}\.meta\.json)\.lock\.(?:(\d+)-[a-f0-9]{24}\.tmp|claim-(\d+)-[a-f0-9]{24})$/;
+
+/** Their names are never reused and they live for milliseconds. The hour covers a PID this process cannot see. */
+export function removeAbandonedTemporaries(directory: string): void {
+	let names: string[];
+	try { names = readdirSync(directory); } catch { return; }
+	for (const name of names) {
+		const match = TEMPORARY_FILE_RE.exec(name) ?? LOCK_LEFTOVER_RE.exec(name);
+		if (!match || !isDead(Number(match[1] ?? match[2]))) continue;
+		const path = join(directory, name);
+		try { if (isLeftover(path)) unlinkSync(path); } catch { /* another process removed it */ }
+	}
+}
+
 function acquireLock(path: string): { lockPath: string; token: string } {
 	mkdirSync(dirname(path), { recursive: true });
 	const lockPath = `${path}.lock`;
 	const deadline = performance.now() + LOCK_WAIT_MS;
 	while (true) {
-		const token = `${process.pid}:${Date.now()}:${randomBytes(12).toString("hex")}`;
+		const token = `${process.pid}:${Date.now()}:${randomBytes(12).toString("hex")}:${processHost()}`;
 		if (publishCompleteLock(lockPath, token)) return { lockPath, token };
+		if (recoverAbandonedLock(lockPath)) continue;
 		if (performance.now() >= deadline) {
 			throw new Error(
-				`timed out waiting for file lock: ${lockPath}. If the lock is stale or corrupt, confirm no optimizer process is using it, then remove the lock file and retry.`,
+				`timed out waiting for file lock: ${lockPath}. If this persists, confirm no optimizer process is using it, then remove the lock file and retry.`,
 			);
 		}
-		Atomics.wait(LOCK_SLEEP, 0, 0, 10);
+		Atomics.wait(LOCK_SLEEP, 0, 0, 5 + Math.random() * 10);
 	}
 }
 
@@ -278,7 +370,10 @@ export function loadUsageFile(path: string): SkillUsageStats {
 export function saveUsageDelta(path: string, delta: SkillUsageStats, pruneOptions?: UsagePruneOptions): SkillUsageStats {
 	return withFileLocks([path], () => {
 		const merged = mergeUsageStats(loadUsageFile(path), delta);
-		const next = pruneOptions ? pruneUsageStats(merged, pruneOptions) : merged;
+		// A new skill starts with one use. Keep it, or a full history could never learn it.
+		const next = pruneOptions
+			? pruneUsageStats(merged, { ...pruneOptions, protectedNames: [...pruneOptions.protectedNames ?? [], ...Object.keys(delta)] })
+			: merged;
 		writeJsonAtomic(path, toUsageFile(next));
 		return next;
 	});
@@ -312,21 +407,6 @@ export function pruneUsageFile(path: string, options: UsagePruneOptions): SkillU
 		if (pruned !== current) writeJsonAtomic(path, toUsageFile(pruned));
 		return pruned;
 	});
-}
-
-export function loadStatsFile(path: string): SavingsByArea {
-	const parsed = readJson(path);
-	return parsed === undefined ? { ...EMPTY_SAVINGS } : normalizeStatsFile(parsed);
-}
-
-export function loadExtractionTelemetryFile(path: string): ExtractionTelemetry {
-	const parsed = readJson(path);
-	return parsed === undefined ? { ...EMPTY_EXTRACTION_TELEMETRY } : normalizeExtractionTelemetry(parsed);
-}
-
-export function loadProviderCacheTelemetryFile(path: string): ProviderCacheTelemetry {
-	const parsed = readJson(path);
-	return parsed === undefined ? { ...EMPTY_PROVIDER_CACHE_TELEMETRY } : normalizeProviderCacheTelemetry(parsed);
 }
 
 export interface SavedStats {
@@ -372,15 +452,6 @@ export function saveStatsDeltas(
 		writeJsonAtomic(path, toStatsFile(savings, Date.now(), extraction, cache));
 		return { savings, extraction, cache };
 	});
-}
-
-export function saveStatsDelta(path: string, delta: SavingsByArea): SavingsByArea {
-	return saveStatsDeltas(path, delta, EMPTY_EXTRACTION_TELEMETRY).savings;
-}
-
-/** Atomically merge one authoritative `message_end` usage delta into stats v3. */
-export function saveProviderCacheTelemetryDelta(path: string, delta: ProviderCacheTelemetry): ProviderCacheTelemetry {
-	return saveStatsDeltas(path, EMPTY_SAVINGS, EMPTY_EXTRACTION_TELEMETRY, delta).cache;
 }
 
 /** Use the current temp location and verify the POSIX parents that can replace it. */
@@ -604,29 +675,31 @@ export function cleanupTemporaryOutputs(options: TemporaryOutputArchiveOptions =
 }
 
 function cleanupArchivedDirectory(directory: string, now: number): number {
-	let removed = 0;
-	let entries;
+	removeAbandonedTemporaries(directory);
+	let names: string[];
 	try {
-		entries = readdirSync(directory, { withFileTypes: true, encoding: "utf8" });
+		names = readdirSync(directory);
 	} catch {
 		return 0;
 	}
-	for (const entry of entries) {
-		if (typeof entry === "string" || !entry.isFile()) continue;
-		const match = OUTPUT_ARCHIVE_FILE_RE.exec(entry.name);
-		if (!match) continue;
-		const digest = match[1];
-		const path = join(directory, entry.name);
+	let removed = 0;
+	for (const digest of new Set(names.flatMap((name) => OUTPUT_ARCHIVE_NAME_RE.exec(name)?.[1] ?? []))) {
+		const path = outputArchivePath(directory, digest);
 		const metadataPath = outputArchiveMetadataPath(directory, digest);
+		const inspect = () => {
+			const info = lstatSync(path, { throwIfNoEntry: false });
+			const expiry = readArchiveExpiry(metadataPath, info?.mtimeMs);
+			return { payload: info !== undefined, expired: (!info || info.isFile()) && expiry.valid && now > expiry.expiresAt };
+		};
 		try {
+			// A fresh lease needs no lock. An archive commits its lease first, so one without a payload waits for its own expiry.
+			if (!inspect().expired) continue;
 			const deleted = withFileLocks([metadataPath], () => {
-				const info = lstatSync(path);
-				if (!info.isFile() || info.isSymbolicLink()) return false;
-				const expiry = readArchiveExpiry(metadataPath, info.mtimeMs);
-				if (!expiry.valid || now <= expiry.expiresAt) return false;
-				unlinkSync(path);
-				try { unlinkSync(metadataPath); } catch { /* best effort */ }
-				return true;
+				const current = inspect();
+				if (!current.expired) return false;
+				if (current.payload) unlinkSync(path);
+				try { unlinkSync(metadataPath); } catch { /* absent, or removed by a later pass */ }
+				return current.payload;
 			});
 			if (deleted) removed += 1;
 		} catch {

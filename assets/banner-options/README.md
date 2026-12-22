@@ -14,7 +14,7 @@ Create ONE finished premium open-source developer tool README banner, wide horiz
 
 ## B: The living index
 
-![The living index: selected cards rise above an intact library](library-b.png)
+![The living index: selected cards rise above an intact library](../banner.png)
 
 Prompt:
 

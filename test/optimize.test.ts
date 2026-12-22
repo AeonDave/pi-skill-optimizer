@@ -88,6 +88,23 @@ test("AUTO keeps one query-independent base and uses a live human overlay", () =
   assert.equal(textOf((database.next as { system: string }).system).includes("prefetch"), false);
 });
 
+test("the query never decides whether the stable base is replaced", () => {
+  let replaced = 0;
+  for (const count of [1, 2, 3, 4, 5]) for (const repeat of [1, 2, 4, 6, 8, 10, 14]) {
+    const skills = Array.from({ length: count }, (_, index) => ({
+      name: `topic-${"abcde"[index]}`,
+      description: `Handle topic ${"abcde"[index]} ${"with careful repository steps ".repeat(repeat)}`.trim(),
+    }));
+    const system = `<available_skills>\n${skills.map((skill) => `  <skill>\n    <name>${skill.name}</name>\n    <description>${skill.description}</description>\n    <location>/skills/${skill.name}/SKILL.md</location>\n  </skill>`).join("\n")}\n</available_skills>`;
+    const base = (content: string) => optimizePayload({ system, messages: [{ role: "user", content }] }, config());
+    const unrelated = base("hello there"), exact = base("use topic-a for topic a");
+    assert.equal(exact.next.system, unrelated.next.system, `${count} skills, description x${repeat}`);
+    assert.ok(exact.removedChars >= 0 && unrelated.removedChars >= 0, "a request never grows");
+    if (unrelated.next.system !== system) replaced++;
+  }
+  assert.ok(replaced > 0);
+});
+
 test("a question after long pasted context still selects a relevant prefetch", () => {
   const prompt = "Context\n" + "z".repeat(6000) + "\nPlan PostgreSQL schema migration rollback";
   const request = { system: catalog(), messages: [{ role: "user", content: prompt }] };
@@ -372,10 +389,8 @@ test("optimization is idempotent and identity-preserving", () => {
 });
 
 test("never-worse returns the original reference for a tiny catalog", () => {
-  const request = {
-    system: catalog(1),
-    messages: [{ role: "user", content: "database migration" }],
-  };
+  const system = "<available_skills>\n  <skill>\n    <name>lint</name>\n    <description>Lint.</description>\n    <location>/lint/SKILL.md</location>\n  </skill>\n</available_skills>";
+  const request = { system, messages: [{ role: "user", content: "lint" }] };
   const result = optimizePayload(request, config());
   assert.equal(result.next, request);
   assert.equal(result.removedChars, 0);

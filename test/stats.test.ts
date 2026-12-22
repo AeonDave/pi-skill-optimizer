@@ -10,9 +10,6 @@ import {
 	normalizeExtractionTelemetry,
 	normalizeProviderCacheTelemetry,
 	normalizeStatsFile,
-	subtractExtractionTelemetry,
-	subtractProviderCacheTelemetry,
-	subtractSavings,
 	toStatsFile,
 	totalSavings,
 } from "../src/stats.ts";
@@ -30,7 +27,6 @@ test("savings arithmetic remains character-only", () => {
 	const second = { skills: 1, tools: 2, output: 3 };
 	assert.deepEqual(addSavings(first, second), { skills: 11, tools: 6, output: 9 });
 	assert.equal(totalSavings(first), 20);
-	assert.deepEqual(subtractSavings({ skills: 12, tools: 3, output: 1 }, { skills: 10, tools: 8, output: 1 }), { skills: 2, tools: 0, output: 0 });
 });
 
 test("extraction telemetry accumulates and subtracts independently", () => {
@@ -38,7 +34,6 @@ test("extraction telemetry accumulates and subtracts independently", () => {
 	const second = { attempts: 2, accepted: 1, fallbackEvidence: 0, fallbackSavings: 1, fallbackError: 0 };
 	const sum = addExtractionTelemetry(first, second);
 	assert.deepEqual(sum, { attempts: 5, accepted: 2, fallbackEvidence: 1, fallbackSavings: 1, fallbackError: 1 });
-	assert.deepEqual(subtractExtractionTelemetry(sum, second), first);
 });
 
 test("v3 stats file round-trips savings, extraction, and authoritative cache telemetry", () => {
@@ -63,7 +58,6 @@ test("provider cache telemetry migrates v2 as empty and merges additively", () =
 	const second = { requests: 1, input: 50, output: 5, cacheRead: 40, cacheWrite: 0, totalCost: 0.0025 };
 	const sum = addProviderCacheTelemetry(first, second);
 	assert.deepEqual(sum, { requests: 3, input: 150, output: 25, cacheRead: 100, cacheWrite: 10, totalCost: 0.0125 });
-	assert.deepEqual(subtractProviderCacheTelemetry(sum, second), first);
 	assert.deepEqual(normalizeProviderCacheTelemetry({ cache: { requests: 2.9, input: -1, output: 4.8, cacheRead: "x", cacheWrite: 3, totalCost: 0.0042 } }), {
 		requests: 2,
 		input: 0,

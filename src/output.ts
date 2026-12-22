@@ -1,5 +1,5 @@
 /**
- * Pure, dependency-free tool-output reduction.
+ * Pure tool-output reduction.
  *
  * The deterministic reducer keeps bounded context around protected evidence. A
  * model-assisted extraction is never trusted directly: it must contain only
@@ -7,6 +7,8 @@
  * bytes to justify replacing the original. Rejected extraction falls back to
  * the deterministic reducer, then to the original text.
  */
+
+import { stripVTControlCharacters } from "node:util";
 
 export const OUTPUT_LINE_SEPARATOR = /\r\n|\n|\r/;
 
@@ -24,6 +26,7 @@ export const DEFAULT_OUTPUT_PATTERNS: readonly RegExp[] = [
 	/^\s*(?:(?:tests?|suites?)\s*:\s*.*\bfailed\b|failures?\s*:\s*[1-9]\d*|(?:expected|actual|received)\s*:)/i,
 	/(?:^|[\s("'`])(?:[A-Za-z]:[\\/]|\/|\.{0,2}[\\/])?[^\s:()[\]{}"'`]+\.[A-Za-z0-9]{1,12}:\d+(?::\d+)?\b/,
 	/^\s*File\s+["'][^"']+["'],\s+line\s+\d+/i,
+	/^\[\d+ more lines in file\. Use offset=\d+ to continue\.\]$/, // Pi's read marks a requested limit only in text
 	/(?:^\s*(?:[-*]\s*)?(?:constraint|requirement|required|must(?:\s+not)?|do\s+not|never|shall(?:\s+not)?)\b|\b(?:must(?:\s+not)?|shall(?:\s+not)?|is required to)\b)/i,
 ];
 
@@ -189,7 +192,9 @@ function testPattern(pattern: RegExp, line: string): boolean {
 }
 
 function matchesAny(line: string, patterns: readonly RegExp[]): boolean {
-	return patterns.some((pattern) => testPattern(pattern, line));
+	// "\u001b[31mERROR" has no word boundary before "ERROR". Colours never hide evidence.
+	const plain = line.includes("\u001b") ? stripVTControlCharacters(line) : line;
+	return patterns.some((pattern) => testPattern(pattern, plain) || (plain !== line && testPattern(pattern, line)));
 }
 
 function combinedEvidencePatterns(additional: readonly RegExp[] | undefined): readonly RegExp[] {

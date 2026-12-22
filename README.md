@@ -6,7 +6,7 @@ Keep a large skill library installed and let Pi look up what it needs. Pi alread
 
 ## Install
 
-Requires **Pi 1.10.0+** and **Node.js 22.19+**.
+Requires **Pi 1.11.0+** and **Node.js 22.19+**.
 
 ```bash
 pi install npm:@aeondave/pi-skill-optimizer
@@ -25,7 +25,7 @@ The defaults work immediately. For project-local installs, version pinning and u
 | When you want to… | What Pi can do |
 |---|---|
 | Find instructions for an unfamiliar task | Search eligible skills locally, browse a prepared topic, or load a known skill and its resources by name. Workers keep instructions already selected by their parent. |
-| Use a tool that starts out hidden from the model | Discover a deferred extension tool with `optimizer_tool_search`. Pi keeps control of MCP, `codemode`, and the tools each worker is allowed to use. |
+| Use a tool that starts out hidden from the model | Discover a deferred extension tool with `optimizer_tool_search`. A tool the model has already seen stays available, also after you resume the session. Pi keeps control of MCP, `codemode`, and the tools each worker is allowed to use. |
 | Check a detail from a long command result | Read the shorter result first, then use `retrieve_output` to recover an exact passage. Later copies of the same large output can refer back to the original. |
 | See what the optimizer changed | Open `/skill-optimizer` for the latest catalog choice, estimated savings and reported provider usage. Use `/skill-optimizer audit` to spot descriptions that are hard to search. |
 
@@ -39,7 +39,7 @@ In a benchmark with **about 400 simulated skills**, one model answered all six t
 | Compact index | 36,989 | 11 |
 | Prepared topic cards | 17,814 | 15 |
 
-Topic cards used **52% fewer input tokens than the compact index** and took four extra requests. Small libraries have less to gain. With one installed skill, the optimizer added 1.9 kB to the first Pi request. [Complete request measurements on Pi 1.10](BENCHMARK.md#complete-first-request-on-pi-1100)
+Topic cards used **52% fewer input tokens than the compact index** and took four extra requests. Small libraries have less to gain. With one installed skill, the optimizer added 1.9 kB to the first Pi request. [Complete request measurements](BENCHMARK.md#complete-first-request)
 
 In a [public retrieval test](BENCHMARK.md#retrieval-on-public-skill-descriptions) with 5,648 skill descriptions, the first result matched an expected skill on **67.4%** of evaluation tasks, up from 23% in 3.2.4. Tasks that need several skills are harder. Use a second, more specific search if a step is missing.
 
@@ -67,7 +67,7 @@ Run init again to finish missing work or refresh changed skills. Skills without 
 
 For example, given “Unisci i documenti scansionati”, the model can browse `office` and compare English summaries even when a text search finds no shared words. The plugin needs no translations or extra model call to choose a topic. [Multilingual trial with and without init](BENCHMARK.md#multilingual-discovery-with-and-without-init)
 
-Reduced results keep their originals in local archives for seven days by default. Collecting a benchmark corpus requires an explicit command. [Privacy and persistence](docs/CONFIGURATION.md#telemetry-and-persistence)
+Reduced results keep their originals in local archives for seven days by default. Files and locks left by a Pi that was killed are cleaned up automatically. Collecting a benchmark corpus requires an explicit command. [Privacy and persistence](docs/CONFIGURATION.md#telemetry-and-persistence)
 
 ## Explore further
 
