@@ -377,6 +377,12 @@ test("RTK coexistence requires per-result ownership evidence", () => {
 	assert.equal(shouldReduceToolResult({ ...base, toolName: "read", rtkHandled: true }), false);
 	assert.equal(shouldReduceToolResult({ ...base, toolName: "read", text: "[skill-optimizer: reduced]" }), false);
 	assert.equal(isKnownReducedOutput("[rtk: filtered output]"), true);
+	for (const toolName of ["read", "web_fetch", "mcp__service__get"]) {
+		assert.equal(shouldReduceToolResult({ ...base, toolName, text: "[config]\n[rtk]\nenabled = true" }), true);
+	}
+	for (const toolName of ["bash", "powershell"]) {
+		assert.equal(shouldReduceToolResult({ ...base, toolName, text: "[rtk: filtered output]" }), false);
+	}
 	assert.equal(isKnownReducedOutput('const marker = "[skill-optimizer:smart; full=";'), false);
 });
 

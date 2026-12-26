@@ -695,12 +695,17 @@ export function outputOwner(details: unknown): "pi" | "rtk" | undefined {
 	return info.rtkHandled === true || info.reducedBy === "rtk" ? "rtk" : undefined;
 }
 
+/** A file containing a TOML [rtk] section is not shell output. Untyped callers stay conservative. */
+export function isRtkSummary(text: string, toolName?: string): boolean {
+	return (!toolName || toolName === "bash" || toolName === "powershell") && /^\[rtk(?::|\])/im.test(text);
+}
+
 /** Recognize outputs already replaced by this extension, history dedup, or RTK. */
-export function isKnownReducedOutput(text: string): boolean {
+export function isKnownReducedOutput(text: string, toolName?: string): boolean {
 	return text.startsWith(`{"$format":"${COLUMNAR_JSON_FORMAT}",`)
 		|| /^\[skill-optimizer:[^\r\n\]]*\]$/m.test(text)
 		|| /^\[duplicate tool result; same-as=htr:[A-Za-z0-9_-]{43}\]$/m.test(text)
-		|| /^\[rtk(?::|\])/im.test(text);
+		|| isRtkSummary(text, toolName);
 }
 
 /**
@@ -709,6 +714,6 @@ export function isKnownReducedOutput(text: string): boolean {
  */
 export function shouldReduceToolResult(options: ToolResultReductionDecision): boolean {
 	if (!matchesOutputTool(options.toolName, options.outputTools)) return false;
-	if (options.alreadyReduced || options.rtkHandled || (options.text && isKnownReducedOutput(options.text))) return false;
+	if (options.alreadyReduced || options.rtkHandled || (options.text && isKnownReducedOutput(options.text, options.toolName))) return false;
 	return true;
 }

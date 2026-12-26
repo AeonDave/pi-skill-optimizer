@@ -9,7 +9,6 @@ import {
 	optimizeSkillCatalog,
 	parseSkills,
 	planSkillPrefetch,
-	rankSkillNames,
 	rankSkillQuery,
 	renderSkillPrefetch,
 	renderStableSkillCatalog,
@@ -308,6 +307,20 @@ test("a weak usage favorite cannot hide a strongly supported match from catalog 
 	assert.equal(result.focusCount, 1);
 });
 
+test("cluster diversity preserves the corroborated prefix ahead of a weak usage favorite", () => {
+	const skills = [
+		skill("alpha", "Postgres backup"), skill("beta", "Postgres backup"), skill("notes", "Backup"),
+		skill("pdf", "Create documents"), skill("svg", "Draw diagrams"),
+	];
+	const options = { usagePrior: { notes: 1 } };
+	const expected = { orderedNames: ["alpha", "beta", "notes"], focusCount: 2 };
+	assert.deepEqual(rankSkillQuery(skills, "postgres backup", options), expected);
+	for (const clusters of [{ graphics: ["pdf", "svg"] }, { backups: ["alpha", "beta"] }]) {
+		const profile = normalizeProfile({ clusters });
+		assert.deepEqual(rankSkillQuery(skills, "postgres backup", { ...options, profile }), expected);
+	}
+});
+
 test("partial generated examples cannot turn an unrelated query into a recommendation", () => {
 	const skills = [skill("badge-reader", "Manage access passes."), skill("editor", "Edit a document.")];
 	const profile = normalizeProfile({ queries: { "badge-reader": ["write a new card to the reader"] } });
@@ -560,10 +573,10 @@ test("catalog ranking matches the full direct order regardless of prefetch rende
 	const options = { profile, maxTopK: 5, usagePrior: { "fixture-1": 10 }, never: ["fixture-4"], fullRenderBudgetChars: 0 };
 	for (const query of ["fixture-2", "cloud deployment", "provision staging infrastructure", "cloud deployment for the workflow that must handle events", "zzzzzz"]) {
 		const expected = planSkillPrefetch(skills, query, options).ranked.map(({ skill }) => skill.name);
-		assert.deepEqual(rankSkillNames(skills, query, options), expected);
+		assert.deepEqual(rankSkillQuery(skills, query, options).orderedNames, expected);
 	}
-	assert.equal(rankSkillNames(skills, "cloud deployment", options).length, skills.length - 1);
-	assert.deepEqual(rankSkillNames(skills, "cloud", { never: ["*"] }), []);
+	assert.equal(rankSkillQuery(skills, "cloud deployment", options).orderedNames.length, skills.length - 1);
+	assert.deepEqual(rankSkillQuery(skills, "cloud", { never: ["*"] }).orderedNames, []);
 });
 
 test("marginal budget skips an oversized result and continues to a useful candidate", () => {

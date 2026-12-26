@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { deduplicateToolResultHistory, type HistoryToolResult } from "../src/history.ts";
 
@@ -16,6 +17,48 @@ test("lone-surrogate history stays unchanged without ambiguous recovery handles"
 	assert.equal(deduplicateToolResultHistory([
 		{ content: valid }, { content: valid },
 	], { minBytes: 0 }).duplicates, 1);
+});
+
+test("preserves stable handles while distinguishing representations and text-block boundaries", () => {
+	const text = large("stable representation ");
+	const oneBlock = [{ type: "text", text }];
+	const joinedText = `${text}\n${text}`;
+	const oneJoinedBlock = [{ type: "text", text: joinedText }];
+	const twoBlocks = [{ type: "text", text }, { type: "text", text }];
+	const input = [
+		{ content: text }, { content: text },
+		{ content: oneBlock }, { content: oneBlock.map((block) => ({ ...block })) },
+		{ content: joinedText }, { content: oneJoinedBlock }, { content: twoBlocks },
+	];
+	const result = deduplicateToolResultHistory(input);
+	const expectedId = `htr:${createHash("sha256").update(`string\0${text}`).digest("base64url")}`;
+	assert.equal(result.duplicates, 2);
+	assert.equal(result.artifacts.length, 2);
+	assert.equal(result.artifacts[0]?.id, expectedId, "string handles retain their established fingerprint format");
+	assert.equal(result.next[0], input[0]);
+	assert.equal(result.next[1]?.content, `[duplicate tool result; same-as=${expectedId}]`);
+	assert.equal(result.next[4], input[4], "string and single-block representations remain distinct");
+	assert.equal(result.next[5], input[5]);
+	assert.equal(result.next[6], input[6], "different block boundaries remain distinct");
+	const retained = deduplicateToolResultHistory([{ content: text }, { content: text }], {
+		retainedIds: new Set([expectedId]),
+		maxArtifacts: 1,
+	});
+	assert.equal(retained.duplicates, 1, "legacy handles remain reusable when the artifact budget is full");
+	assert.equal(retained.artifacts[0]?.id, expectedId);
+});
+
+test("never changes nested results marked with parentToolCallId", () => {
+	const text = large("nested result ");
+	const input = [
+		{ content: text },
+		{ content: text, parentToolCallId: "parent-call" },
+		{ content: text, parentToolCallId: "parent-call" },
+	];
+	const result = deduplicateToolResultHistory(input);
+	assert.equal(result.next, input);
+	assert.equal(result.duplicates, 0);
+	assert.deepEqual(result.artifacts, []);
 });
 
 test("keeps the first exact result and replaces only later duplicates with recoverable opaque references", () => {
@@ -108,6 +151,18 @@ test("history leaves native limits, RTK results and existing recovery markers in
 	const result = deduplicateToolResultHistory(input);
 	assert.equal(result.duplicates, 1, "only the final plain copy can become a reference");
 	for (let i = 0; i < input.length - 1; i++) assert.equal(result.next[i], input[i]);
+});
+
+test("an RTK section in a file is data, but shell markers still protect that result", () => {
+	const content = "[rtk]\n" + large("setting = true\n");
+	const read = { toolName: "read", content };
+	const shell = { toolName: "bash", content };
+	for (const results of [[shell, read, read], [read, shell, read], [read, read, shell]]) {
+		const pass = deduplicateToolResultHistory(results);
+		assert.equal(pass.duplicates, 1);
+		assert.equal(pass.next[results.indexOf(shell)], shell);
+		assert.equal(pass.next[results.indexOf(read)], read);
+	}
 });
 
 test("history deduplicates only text while keeping each structured result", () => {

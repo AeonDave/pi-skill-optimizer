@@ -6,7 +6,7 @@ Keep a large skill library installed and let Pi look up what it needs. Pi alread
 
 ## Install
 
-Requires **Pi 1.11.0+** and **Node.js 22.19+**.
+Requires **Pi 1.12.0+** and **Node.js 22.19+**.
 
 ```bash
 pi install npm:@aeondave/pi-skill-optimizer
@@ -18,7 +18,7 @@ Restart Pi and check its status with the following command.
 /skill-optimizer
 ```
 
-The defaults work immediately. For project-local installs, version pinning and upgrades, see [installation and updates](docs/CONFIGURATION.md#installation-and-updates).
+The defaults work immediately. **Upgrading from 3.4.0?** Version 3.5.0 keeps your existing profile. Run `pi update npm:@aeondave/pi-skill-optimizer` for an unpinned npm install, then restart Pi. For a local checkout, run `/reload` after updating the source. No new `init` is needed just for this upgrade. See [installation and updates](docs/CONFIGURATION.md#installation-and-updates).
 
 ## Features
 
@@ -31,7 +31,9 @@ The defaults work immediately. For project-local installs, version pinning and u
 
 ## When does it pay off?
 
-In a benchmark with **about 400 simulated skills**, one model answered all six tasks correctly in each mode and loaded only the skills each task needed. The provider reported these totals across the six tasks. [Benchmark setup and cache breakdown](BENCHMARK.md#live-model-skill-selection)
+On Pi 1.12.0, version 3.5.0 reduced median local preparation time for 2,000 skills from **29.98 ms to 5.75 ms** compared with 3.4.0. Aggregate retrieval scores on the same 3,799 evaluation queries were unchanged. These are [local measurements](BENCHMARK.md#cost-of-unchanged-history), not provider latency or cache hits.
+
+In an earlier benchmark with **about 400 simulated skills**, one model answered all six tasks correctly in each mode and loaded only the skills each task needed. The provider reported these totals across the six tasks. [Benchmark setup and cache breakdown](BENCHMARK.md#live-model-skill-selection)
 
 | Catalog the model saw | Input tokens, including cache reads | Model requests |
 |---|---:|---:|
@@ -39,7 +41,7 @@ In a benchmark with **about 400 simulated skills**, one model answered all six t
 | Compact index | 36,989 | 11 |
 | Prepared topic cards | 17,814 | 15 |
 
-Topic cards used **52% fewer input tokens than the compact index** and took four extra requests. Small libraries have less to gain. With one installed skill, the optimizer added 1.9 kB to the first Pi request. [Complete request measurements](BENCHMARK.md#complete-first-request)
+Topic cards used **52% fewer input tokens than the compact index** and took four extra requests. Small libraries have less to gain. With one installed skill, the optimizer added 1.7 kB to the first Pi request. [Complete request measurements](BENCHMARK.md#complete-first-request)
 
 In a [public retrieval test](BENCHMARK.md#retrieval-on-public-skill-descriptions) with 5,648 skill descriptions, the first result matched an expected skill on **67.4%** of evaluation tasks, up from 23% in 3.2.4. Tasks that need several skills are harder. Use a second, more specific search if a step is missing.
 

@@ -448,6 +448,12 @@ function cloneStableCatalogResult(result: StableCatalogResult): StableCatalogRes
 	};
 }
 
+/** Validate every raw row of a single native block, including duplicates and
+ * exclusions. Reuse the bounded XML cache, never a caller's permission decision. */
+export function nativeCatalogRows(block: string, never: readonly string[] = []): Skill[] {
+	return prepareStableCatalog(block, never).blocks[0]?.parsed.map(skill => ({ ...skill })) ?? [];
+}
+
 /** Inspect the immutable all-name floor without rendering the catalog a first time. */
 export function inspectStableSkillCatalog(
 	text: string,
@@ -816,6 +822,7 @@ function diversityOrder(
 	remaining: number[],
 	skills: readonly Skill[],
 	scores: readonly number[],
+	tier: (index: number) => number,
 	profile: SkillOptimizerProfile,
 	prefixLimit: number,
 ): number[] {
@@ -827,9 +834,11 @@ function diversityOrder(
 	while (remaining.length > 0 && ordered.length < limit) {
 		let bestIndex = 0;
 		let bestAdjusted = -Infinity;
-		// The first result already follows the explicit-name and score order. No cluster has repeated yet.
-		for (let index = 0; ordered.length > 0 && index < remaining.length; index += 1) {
+		// Cluster penalties can reorder scores only within the leading rank tier.
+		const leadingTier = tier(remaining[0]);
+		for (let index = 0; index < remaining.length; index += 1) {
 			const candidate = remaining[index];
+			if (tier(candidate) !== leadingTier) break;
 			const repeated = (clusters.get(skills[candidate].name) ?? [])
 				.reduce((sum, cluster) => sum + (clusterCounts.get(cluster) ?? 0), 0);
 			const adjusted = scores[candidate] / (1 + repeated * 0.18);
@@ -837,6 +846,7 @@ function diversityOrder(
 				bestAdjusted = adjusted;
 				bestIndex = index;
 			}
+			if (!repeated) break; // Later scores in this tier cannot beat an unpenalized one.
 		}
 		const [picked] = remaining.splice(bestIndex, 1);
 		ordered.push(picked);
@@ -973,12 +983,12 @@ function rankMatches(
 	// Keep a weak favorite behind corroborated hits, but let usage break comparable ties.
 	const corroborated = (i: number) => exact[i] >= 8
 		|| (!discouraged.has(i) && (exact[i] >= 7 || (evidence[i]?.length ?? 0) >= 2));
-	const sorted = [...eligible].sort((a, b) => Number(available[b].name === directName) - Number(available[a].name === directName)
-		|| (!prose && rawTerms.length >= 2 ? Number(corroborated(b)) - Number(corroborated(a)) : 0)
+	const tier = (i: number) => available[i].name === directName ? 2 : Number(!prose && rawTerms.length >= 2 && corroborated(i));
+	const sorted = [...eligible].sort((a, b) => tier(b) - tier(a)
 		|| fused[b] - fused[a] || exact[b] - exact[a] || available[a].name.localeCompare(available[b].name));
 	const minTopK = clamp(Math.trunc(options.minTopK ?? 3), 0, available.length);
 	const maxTopK = clamp(Math.trunc(options.maxTopK ?? 16), minTopK, available.length);
-	const order = diversityOrder(sorted, available, fused, profile, maxTopK);
+	const order = diversityOrder(sorted, available, fused, tier, profile, maxTopK);
 
 	// RRF ranks are deliberately close together. Judge support on the original
 	// evidence instead, keeping the complete ranking available for pagination.
@@ -1044,10 +1054,6 @@ export function rankSkillQuery(skills: readonly Skill[], query: string, options:
 		orderedNames: matches ? matches.order.map((index) => matches.available[index].name) : [],
 		focusCount: matches?.focusCount ?? 0,
 	};
-}
-
-export function rankSkillNames(skills: readonly Skill[], query: string, options: SkillPrefetchOptions = {}): string[] {
-	return rankSkillQuery(skills, query, options).orderedNames;
 }
 
 export function planSkillPrefetch(

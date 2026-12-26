@@ -424,15 +424,6 @@ function measureResult(result: CatalogBrowseResult): CatalogBrowseResult {
 	return result;
 }
 
-export function browseSkillCatalog(
-	skills: readonly CatalogSkillSource[],
-	metadata?: CatalogMetadata,
-	options: CatalogBrowseOptions = {},
-): CatalogBrowseResult {
-	const catalog = prepareSkillCatalog(skills, metadata);
-	return browsePrepared(catalog, options);
-}
-
 /**
  * Captures values once. Registry/profile owners can reuse this browser until they
  * explicitly replace their snapshot; caller mutations never affect its cursors.
@@ -482,7 +473,7 @@ function rankedCards(
 function browsePrepared(
 	catalog: PreparedSkillCatalog,
 	options: CatalogBrowseOptions,
-	plans?: Map<string, CatalogBrowsePlan>,
+	plans: Map<string, CatalogBrowsePlan>,
 ): CatalogBrowseResult {
 	const rawTags = options.tags ?? [];
 	if (!Array.isArray(rawTags) || rawTags.length > CATALOG_TAGS.length + 1) throw new RangeError("Too many catalog tags");
@@ -502,7 +493,7 @@ function browsePrepared(
 	if (!Number.isFinite(pageSize)) throw new RangeError("Invalid catalog page size");
 	const promotions = Math.min(RESCUE_PROMOTION_LIMIT, options.focusCount ?? RESCUE_PROMOTION_LIMIT);
 	const planKey = JSON.stringify({ tags, match, query, orderedNames: options.orderedNames, promotions });
-	let plan = plans?.get(planKey);
+	let plan = plans.get(planKey);
 	if (!plan) {
 		const bucket = tags.length ? catalog.skills.filter((item) => match === "all"
 			? tags.every((tag) => item.tags.includes(tag))
@@ -517,10 +508,8 @@ function browsePrepared(
 			facets: bucket ? facetsFor(bucket) : catalog.facets,
 			filterHash: fingerprintText(JSON.stringify({ tags, match, query, order: candidates.map(({ name }) => name) })),
 		};
-		if (plans) {
-			plans.set(planKey, plan);
-			while (plans.size > 8) plans.delete(plans.keys().next().value as string);
-		}
+		plans.set(planKey, plan);
+		while (plans.size > 8) plans.delete(plans.keys().next().value as string);
 	}
 	const { candidates, facets, filterHash } = plan;
 	const offset = options.cursor ? readCursor(options.cursor, catalog.fingerprint, filterHash, candidates.length) : 0;
@@ -528,9 +517,16 @@ function browsePrepared(
 	const automatic = firstPage && !!query && options.pageSize === undefined && options.focusCount !== undefined;
 	const focus = automatic ? options.focusCount ?? 0 : 0;
 	if (focus) {
+		let prefix = focus;
+		if (tags.length && options.orderedNames && focus > promotions) {
+			// A strong hit moved to the rescue tail cannot lend its slot to a weak bucket card.
+			const supported = new Set(options.orderedNames.slice(0, focus));
+			const firstWeak = candidates.findIndex(({ name }) => !supported.has(name));
+			if (firstWeak !== -1) prefix = firstWeak;
+		}
 		// If all leading cards are rescues, still show one member of the requested bucket.
 		const bucketStart = tags.length ? candidates.findIndex((item) => !item.rescue) : 0;
-		pageSize = Math.min(pageSize, Math.max(bucketStart + 1, focus));
+		pageSize = Math.min(pageSize, Math.max(bucketStart + 1, prefix));
 	} else if (automatic) {
 		// Weak overlap must not hurt cross-language browsing or promote off-topic names.
 		pageSize = Math.min(pageSize, plan.bucketSize || 3);

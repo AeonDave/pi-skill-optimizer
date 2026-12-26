@@ -32,11 +32,7 @@ export interface UsagePruneOptions {
 	now?: number;
 }
 
-/**
- * Bound the user-message scan so a long transcript cannot make per-request
- * evidence collection unbounded. Evidence is deduplicated and capped anyway;
- * the window keeps the most recent human turns.
- */
+/** Bound offline batch scans. Pi delivers a single finalized message at a time. */
 export const MAX_USAGE_SCAN_MESSAGES = 512;
 
 const MENTION_TOKEN_RUN = /[a-z0-9:_-]+/g;
@@ -57,17 +53,16 @@ function escapeRegExp(value: string): string {
 
 /**
  * Full matcher for names that contain characters outside the mention-token
- * alphabet (for example `c++` or `a b`). Precompiled once per request.
+ * alphabet (for example `c++` or `a b`). Precompiled once per registry.
  */
 function mentionPattern(name: string): RegExp {
 	return new RegExp(`(^|[^a-z0-9:_-])(?:/skill:|/)?${escapeRegExp(name)}($|[^a-z0-9:_-])`);
 }
 
-interface SkillMatcher {
+interface PatternSkill {
 	lower: string;
 	name: string;
-	/** Present only for names the token scan cannot represent exactly. */
-	pattern?: RegExp;
+	pattern: RegExp;
 }
 
 function stableHash(value: string): string {
@@ -94,32 +89,22 @@ function objectId(value: Record<string, unknown>): string | undefined {
  * mention and a `skill:` run preceded by `/` and a boundary is the `/skill:`
  * mention form. Names with other characters keep the full regex.
  */
-function collectMatchers(selectedSkills: readonly string[]): SkillMatcher[] {
-	const matchers: SkillMatcher[] = [];
-	const seen = new Set<string>();
+export function createUsageCollector(selectedSkills: readonly string[]): (payload: unknown) => SkillUsageEvidence[] {
+	const selected = new Map<string, string>();
+	const patternSkills: PatternSkill[] = [];
 	for (const name of selectedSkills) {
 		if (!name) continue;
 		const lower = name.toLowerCase();
-		if (seen.has(lower)) continue;
-		seen.add(lower);
-		matchers.push(MENTION_TOKEN_NAME.test(lower)
-			? { lower, name }
-			: { lower, name, pattern: mentionPattern(lower) });
+		if (selected.has(lower)) continue;
+		selected.set(lower, name);
+		if (!MENTION_TOKEN_NAME.test(lower)) patternSkills.push({ lower, name, pattern: mentionPattern(lower) });
 	}
-	return matchers;
+	return payload => collectEvidence(payload, selected, patternSkills);
 }
 
-export function collectSkillUsageEvidence(payload: unknown, selectedSkills: readonly string[]): SkillUsageEvidence[] {
-	const selected = new Map(selectedSkills.filter(Boolean).map((name) => [name.toLowerCase(), name]));
-	if (selected.size === 0) return [];
+function collectEvidence(payload: unknown, selected: ReadonlyMap<string, string>, patternSkills: readonly PatternSkill[]): SkillUsageEvidence[] {
+	if (!selected.size) return [];
 	const normalizedMessages = normalizeRequest(payload).messages;
-
-	const tokenSkills = new Map<string, string>();
-	const patternSkills: SkillMatcher[] = [];
-	for (const matcher of collectMatchers(selectedSkills)) {
-		if (matcher.pattern) patternSkills.push(matcher);
-		else tokenSkills.set(matcher.lower, matcher.name);
-	}
 
 	const userMessageIndices: number[] = [];
 	for (let messageIndex = normalizedMessages.length - 1; messageIndex >= 0; messageIndex--) {
@@ -137,12 +122,12 @@ export function collectSkillUsageEvidence(payload: unknown, selectedSkills: read
 		const source = message.sourceId === undefined
 			? `index:${messageIndex}:${stableHash(text)}`
 			: `id:${message.sourceId}`;
-		if (tokenSkills.size > 0) {
+		if (selected.size > patternSkills.length) {
 			MENTION_TOKEN_RUN.lastIndex = 0;
 			let match: RegExpExecArray | null;
 			while ((match = MENTION_TOKEN_RUN.exec(text)) !== null) {
 				const run = match[0];
-				const direct = tokenSkills.get(run);
+				const direct = selected.get(run);
 				if (direct !== undefined) {
 					const key = `user:${source}:${run}`;
 					evidence.set(key, { key, name: direct });
@@ -152,14 +137,14 @@ export function collectSkillUsageEvidence(payload: unknown, selectedSkills: read
 				if (text.charCodeAt(start - 1) !== 47) continue; // "/"
 				if (start >= 2 && isMentionTokenCode(text.charCodeAt(start - 2))) continue;
 				const candidate = run.slice(SKILL_TOKEN_PREFIX.length);
-				const prefixed = tokenSkills.get(candidate);
+				const prefixed = selected.get(candidate);
 				if (prefixed === undefined) continue;
 				const key = `user:${source}:${candidate}`;
 				evidence.set(key, { key, name: prefixed });
 			}
 		}
 		for (const matcher of patternSkills) {
-			if (!matcher.pattern!.test(text)) continue;
+			if (!matcher.pattern.test(text)) continue;
 			const key = `user:${source}:${matcher.lower}`;
 			evidence.set(key, { key, name: matcher.name });
 		}

@@ -2,6 +2,14 @@
 
 All notable changes are documented here.
 
+## 3.5.0 - 2026-12-26
+
+- Target Pi 1.12.0 and remove the temporary semver override. When a verified catalog replacement succeeds, remove Pi's adjacent instructions to load files by paths that are no longer in the prompt.
+- Preserve explicit tool activations across the first prompt and resume. Dropping an MCP tool no longer hides unrelated local tools. Keep supervisor commands available and avoid rebuilding an unchanged tool list.
+- Preserve direct match priority during cluster diversification. Do not spend a first-page slot on an unrelated topic card just because a strong result moved to a later page.
+- Reuse catalog metadata and usage matchers, defer statistics writes off the first provider dispatch, and keep a valid profile usable when usage history is unreadable.
+- Avoid serializing and hashing every unique single-block history result. Preserve nested programmatic results and multi-block history. Treat literal RTK sections in files as ordinary data.
+
 ## 3.4.0 - 2026-12-22
 
 - Target Pi 1.11.0.

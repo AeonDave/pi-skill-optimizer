@@ -5,7 +5,9 @@
  * Every printed number is measured during this run.
  */
 import { normalizeProfile } from "../src/profile.ts";
-import { appendToLatestHumanInput, extractRequestQuery, normalizeRequest } from "../src/request.ts";
+import { PREFETCH_MARKER, extractRequestQuery, normalizeRequest } from "../src/request.ts";
+import { optimizePayload } from "../src/optimize.ts";
+import { DEFAULT_CONFIG } from "../src/config.ts";
 import {
 	optimizeSkillCatalog,
 	parseSkills,
@@ -206,8 +208,7 @@ const idempotent = rerendered.text === stable.text
 	&& rerendered.removedChars === 0;
 
 const LATEST_HUMAN = "mobile android dex instrument";
-const PREFETCH_ATTACHMENT_MARKER = "<!--skill-prefetch-attachment:auto:v2-->";
-const providerPayloads: unknown[] = [
+const providerPayloads = [
 	{
 		messages: [
 			{ role: "user", content: "crypto rsa historical request" },
@@ -260,13 +261,22 @@ const providerChecks = providerPayloads.map((payload) => {
 	const result = optimizeSkillCatalog(CATALOG, query, AUTO_OPTIONS);
 	const overlay = renderSkillPrefetch(result.plan);
 	const before = humanTexts(payload);
-	const attached = appendToLatestHumanInput(payload, overlay, PREFETCH_ATTACHMENT_MARKER);
+	const config = {
+		...DEFAULT_CONFIG, profile: PROFILE, skillSources: SKILLS, resolverAvailable: true,
+		prefetchTarget: AUTO_OPTIONS.targetTopK!, prefetchMin: AUTO_OPTIONS.minTopK!,
+		prefetchMax: AUTO_OPTIONS.maxTopK!, prefetchBudgetChars: AUTO_OPTIONS.fullRenderBudgetChars!,
+	};
+	const request = { ...payload, system: CATALOG };
+	const optimized = optimizePayload(request, config);
+	const attached = optimized.next;
 	const after = humanTexts(attached);
-	const expectedLatest = `${before.at(-1)}\n${PREFETCH_ATTACHMENT_MARKER}\n${overlay}`;
+	const expectedLatest = `${before.at(-1)}\n${PREFETCH_MARKER}\n${overlay}`;
 	const latestOnly = before.length === after.length
 		&& JSON.stringify(before.slice(0, -1)) === JSON.stringify(after.slice(0, -1))
 		&& after.at(-1) === expectedLatest;
-	const attachmentIdempotent = appendToLatestHumanInput(attached, overlay, PREFETCH_ATTACHMENT_MARKER) === attached;
+	const attachmentIdempotent = optimizePayload(attached, config).next === attached
+		&& optimized.removedChars === JSON.stringify(request).length - JSON.stringify(attached).length
+		&& sameNames(optimized.selected, result.plan.selectedNames);
 	return {
 		query,
 		latestHumanQuery: query === LATEST_HUMAN,

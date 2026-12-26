@@ -77,7 +77,8 @@ first page only, and `nextCursor` is a short `{o,s}` token whose signature
 covers version, catalog fingerprint, filter hash and offset. Tag and empty
 browses page at the 50-card cap; query-only lexical search has a default cap of 10.
 By default, the first text-search page stops at the supported prefix rather
-than filling its budget. If that prefix only contains promoted outsiders, show
+than filling its budget. Count this prefix **after** moving unpromoted outsiders
+to the tail. If that prefix only contains promoted outsiders, show
 one card from the requested topic too. With weak or absent textual evidence,
 a selected topic remains browsable: show all summaries if they fit. For a larger
 topic without a rescue tail, try three summaries plus all names; otherwise
@@ -110,7 +111,9 @@ The compact index works as follows.
    in the name or description. This favors a concise specialist over a broad
    description that happens to contain many task words. Aliases and generated
    examples do not receive that bonus. Name, typo and usage bonuses are bounded. Usage alone never qualifies a candidate.
-5. Apply negative hints and a small cluster-diversity adjustment, then select
+5. Apply negative hints and a small cluster-diversity adjustment within each
+   evidence tier. An unrelated cluster cannot move a weak historical favorite
+   ahead of corroborated matches. Then select
    within adaptive count and character budgets. Explicitly protected skills have
    their own guarantee; they can exceed ordinary prefetch budgets.
 

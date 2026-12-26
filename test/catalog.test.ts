@@ -3,7 +3,8 @@ import { test } from "node:test";
 import {
 	CATALOG_TAGS,
 	CATALOG_VERSION,
-	browseSkillCatalog,
+	type CatalogBrowseOptions,
+	type CatalogSkillSource,
 	catalogSourceHash,
 	createSkillCatalogBrowser,
 	normalizeCatalogMetadata,
@@ -11,6 +12,12 @@ import {
 	renderTagDirectory,
 	type CatalogMetadata,
 } from "../src/catalog.ts";
+
+function browseSkillCatalog(
+	sources: readonly CatalogSkillSource[], profile?: CatalogMetadata, options?: CatalogBrowseOptions,
+) {
+	return createSkillCatalogBrowser(sources, profile).browse(options);
+}
 
 const skills = [
 	{ name: "design-guide", description: "Design application boundaries and data ownership." },
@@ -512,6 +519,29 @@ test("an incidental query term does not hide a multilingual topic behind a short
 	assert.equal(strong.items.length, 1);
 	assert.equal(strong.rest, undefined);
 	assert.ok(strong.nextCursor);
+});
+
+test("strong rescues moved to the tail do not pad the automatic page with unrelated bucket cards", () => {
+	const { list, source } = diet(2);
+	const orderedNames = ["out-1", "out-2", "out-3", "out-4", "out-5"];
+	const outsiders = orderedNames.map(name => ({ name, description: "Postgres backup" }));
+	const browser = createSkillCatalogBrowser([...list, ...outsiders], source);
+	const options = { tags: ["review"], query: "postgres backup", orderedNames, focusCount: 5 };
+	const first = browser.browse(options);
+	assert.deepEqual(first.items.map(({ name, rescue }) => rescue ? `+${name}` : name),
+		["+out-1", "+out-2", "+out-3", list[0].name]);
+	assert.equal(first.total, 7);
+	assert.ok(first.nextCursor);
+	const next = browser.browse({ ...options, cursor: first.nextCursor });
+	assert.deepEqual(next.items.map(({ name }) => name), [list[1].name, "out-4", "out-5"]);
+	assert.equal(next.nextCursor, undefined);
+	assert.equal(browser.browse({ ...options, pageSize: 5 }).items.length, 5);
+
+	const mixed = { ...options, orderedNames: ["out-1", list[0].name, "out-2", "out-3", list[1].name] };
+	assert.deepEqual(browser.browse({ ...mixed, focusCount: 4 }).items.map(({ name }) => name),
+		["out-1", list[0].name, "out-2"]);
+	assert.deepEqual(browser.browse(mixed).items.map(({ name }) => name),
+		["out-1", list[0].name, "out-2", list[1].name, "out-3"]);
 });
 
 test("bounded rescue promotion moves ranker top-3 outsiders into the head and caps at three", () => {

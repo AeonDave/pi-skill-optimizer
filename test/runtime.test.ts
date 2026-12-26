@@ -62,6 +62,7 @@ function createRuntime(options: RuntimeOptions = {}) {
 		(options.initialTools ?? []).map((tool) => [tool.name, tool]),
 	);
 	const activeTools = new Set(options.initialActive ?? []);
+	let loadoutWrites = 0;
 	const api = {
 		registerToolRenderer() {},
 		registerTool(definition: unknown) {
@@ -87,6 +88,7 @@ function createRuntime(options: RuntimeOptions = {}) {
 		getAllTools() { return [...allTools.values()]; },
 		getActiveTools() { return [...activeTools]; },
 		setActiveTools(names: string[]) {
+			loadoutWrites++;
 			activeTools.clear();
 			for (const name of names) if (name !== options.hostRefuses) activeTools.add(name);
 		},
@@ -112,6 +114,7 @@ function createRuntime(options: RuntimeOptions = {}) {
 		ctx,
 		tools,
 		activeTools,
+		loadoutWrites: () => loadoutWrites,
 		notifications,
 		statuses,
 		entries,
@@ -322,6 +325,86 @@ test("planning and search respect case-sensitive tool grants and report only hos
 	} finally { runtime.dispose(); }
 });
 
+test("an unchanged loadout never asks Pi to rebuild its system prompt", async () => {
+	const runtime = createRuntime();
+	try {
+		await runtime.fire("session_start", {});
+		await beforePrompt(runtime, "Hello");
+		await beforePrompt(runtime, "Another turn");
+		assert.equal(runtime.loadoutWrites(), 0);
+	} finally { runtime.dispose(); }
+});
+
+test("a hidden MCP tool does not withdraw unrelated AUTO deferrals or override a persona", async () => {
+	for (const narrowed of [false, true]) {
+		const runtime = createRuntime({
+			config: { toolPrefetchMax: 1 },
+			initialTools: [
+				{ name: "read", description: "Read files.", exposure: "direct" },
+				{ name: "database_query", description: "Query PostgreSQL database migrations.", exposure: "direct" },
+				{ name: "browser_accessibility", description: "Run Playwright browser accessibility tests.", exposure: "direct" },
+				{ name: "mcp__docs__find", description: "Look up manuals.", exposure: "direct" },
+			],
+			initialActive: ["read", "database_query", "browser_accessibility", "mcp__docs__find"],
+		});
+		try {
+			await beforePrompt(runtime, "Review PostgreSQL database migrations.");
+			assert.ok(!runtime.activeTools.has("browser_accessibility"));
+			runtime.setHostToolExposure("mcp__docs__find", "hidden");
+			if (narrowed) runtime.activeTools.delete("database_query");
+			await beforePrompt(runtime, "Run Playwright browser accessibility tests.");
+			assert.equal(runtime.activeTools.has("browser_accessibility"), !narrowed);
+			assert.equal(runtime.activeTools.has("database_query"), !narrowed);
+			assert.ok(!runtime.activeTools.has("mcp__docs__find"));
+		} finally { runtime.dispose(); }
+	}
+});
+
+test("only a real MCP exposure change exempts a missing name from the narrower allowlist", async () => {
+	for (const exposure of ["direct", "deferred", "codemode"] as const) {
+		const runtime = createRuntime({
+			config: { toolPrefetchMax: 1 },
+			initialTools: [
+				{ name: "read", description: "Read a file." },
+				{ name: "invoices", description: "Find customer invoices and billing totals." },
+				{ name: "forecast", description: "Weather forecast for a city." },
+				{ name: "mcp__docs__find", description: "Find documentation.", exposure },
+			],
+			initialActive: ["read", "invoices", "forecast", "mcp__docs__find"],
+		});
+		try {
+			await beforePrompt(runtime, "Show customer invoices and billing totals");
+			assert.ok(!runtime.activeTools.has("forecast"));
+			if (exposure === "direct") runtime.setHostToolExposure("mcp__docs__find", "deferred");
+			runtime.activeTools.delete("mcp__docs__find");
+			await beforePrompt(runtime, "Weather forecast for a city");
+			assert.equal(runtime.activeTools.has("forecast"), exposure === "direct");
+			await executeTool(runtime, "optimizer_tool_search", { query: "forecast" });
+			assert.equal(runtime.activeTools.has("forecast"), exposure === "direct");
+			assert.ok(!runtime.activeTools.has("mcp__docs__find"));
+		} finally { runtime.dispose(); }
+	}
+});
+
+test("an unexplained host withdrawal remains authoritative even if the tool also becomes hidden", async () => {
+	const runtime = createRuntime({
+		config: { toolPrefetchMax: 1 },
+		initialTools: [
+			{ name: "read", description: "Read a file." },
+			{ name: "invoices", description: "Find customer invoices and billing totals." },
+			{ name: "forecast", description: "Weather forecast for a city." },
+		],
+		initialActive: ["read", "invoices", "forecast"],
+	});
+	try {
+		await beforePrompt(runtime, "Show customer invoices and billing totals");
+		assert.ok(!runtime.activeTools.has("forecast"));
+		runtime.setHostToolExposure("invoices", "hidden");
+		await beforePrompt(runtime, "Weather forecast for a city");
+		assert.ok(!runtime.activeTools.has("forecast"));
+	} finally { runtime.dispose(); }
+});
+
 test("external persona narrowing after optimizer planning resets its permission baseline", async () => {
 	const runtime = createRuntime({
 		config: { toolPrefetchMax: 1 },
@@ -493,6 +576,15 @@ test("history artifact handles stay retrievable across repeated contexts at the 
 	} finally {
 		runtime.dispose();
 	}
+});
+
+test("the text-page resolver never replaces multiple original blocks with an ambiguous joined handle", async () => {
+	const runtime = createRuntime();
+	try {
+		const content = [{ type: "text", text: "a".repeat(4096) + "\r" }, { type: "text", text: "end" }];
+		const messages = ["a", "b"].map(toolCallId => ({ role: "toolResult", toolCallId, toolName: "read", content }));
+		assert.deepEqual(await runtime.fire("context_with_system", { messages }), [undefined]);
+	} finally { runtime.dispose(); }
 });
 
 test("retrieve_output pages a giant line with separate continuation instructions and verbatim text", async () => {
@@ -1143,6 +1235,60 @@ test("unreadable profiles are reported as unavailable, not as missing init", asy
 	}
 });
 
+test("an unavailable profile never prunes usage with a fallback protection list", async () => {
+	const skill = modelSkill("visible");
+	const runtime = createRuntime({ skills: [skill] });
+	try {
+		const critical = { count: 1, lastUsed: 1 };
+		writeFileSync(getGlobalUsagePath(), JSON.stringify({ version: 1, skills: { critical } }));
+		writeFileSync(getProfilePaths(runtime.cwd).global, "{");
+		await runtime.fire("before_agent_start", { prompt: "visible", systemPromptOptions: { sections: {}, skills: [skill] } });
+		await runtime.fire("message_end", { message: { role: "user", content: "Use visible" } });
+		await runtime.command();
+		const stored = JSON.parse(readFileSync(getGlobalUsagePath(), "utf8")).skills;
+		assert.deepEqual(stored.critical, critical);
+		assert.equal(stored.visible.count, 1);
+	} finally { runtime.dispose(); }
+});
+
+test("unreadable usage neither masks a valid catalog nor rewrites the broken history", async () => {
+	const skills = Array.from({ length: 60 }, (_, i) => modelSkill("catalog-test-" + i));
+	const runtime = createRuntime({ skills });
+	try {
+		const hashes = Object.fromEntries(skills.map(s => [s.name, hashSkill(s.name, s.description)]));
+		writeFileSync(getProfilePaths(runtime.cwd).global, JSON.stringify({
+			initVersion: INIT_PROFILE_VERSION, skillHashes: hashes, critical: [skills[0].name],
+			catalog: { version: 1, cards: Object.fromEntries(skills.map(s => [
+				s.name, { sourceHash: hashes[s.name], tags: ["testing"], summary: "Review tests." },
+			])) },
+		}));
+		writeFileSync(getGlobalUsagePath(), "{");
+		await runtime.fire("before_agent_start", { prompt: "Hello", systemPromptOptions: { sections: {}, skills } });
+		const messages = [{ role: "system", sections: { skills: nativeCatalogBlocks(skills) } }];
+		assert.match(skillSection(await runtime.fire("context_with_system", { messages })), /<skill_directory /);
+		await runtime.command();
+		assert.ok(runtime.notifications.some(m => m.includes("usage.json")));
+		assert.match(runtime.notifications.at(-1)!, /init readiness: current/);
+		assert.match(runtime.notifications.at(-1)!, /critical: +catalog-test-0/);
+		assert.equal(readFileSync(getGlobalUsagePath(), "utf8"), "{");
+	} finally { runtime.dispose(); }
+});
+
+test("the first context pass queues savings without writing on the provider request path", async () => {
+	const skills = Array.from({ length: 24 }, (_, i) => modelSkill("guide-" + i));
+	const runtime = createRuntime({ skills });
+	try {
+		await runtime.fire("before_agent_start", { prompt: "Hello", systemPromptOptions: { sections: {}, skills } });
+		const messages = [{ role: "system", sections: { skills: nativeCatalogBlocks(skills) } }];
+		assert.match(skillSection(await runtime.fire("context_with_system", { messages })), /skill_index/);
+		assert.equal(existsSync(getStatsPath()), false);
+		await runtime.fire("message_end", { message: { role: "assistant", usage: { input: 1, output: 1 } } });
+		const stats = JSON.parse(readFileSync(getStatsPath(), "utf8"));
+		assert.ok(stats.lifetime.skills > 0);
+		assert.equal(stats.cache.requests, 1);
+	} finally { runtime.dispose(); }
+});
+
 test("status refresh preserves pending skill usage when the usage flush is temporarily blocked", async () => {
 	const skill = modelSkill();
 	const runtime = createRuntime({ skills: [skill] });
@@ -1290,6 +1436,34 @@ test("tag browsing exposes method skills, exact loads and stale unclassified car
 		const loaded = await executeTool(runtime, "skill_search", { action: "load", name: skill.name }) as { content: Array<{ text: string }> };
 		assert.equal(loaded.content[0].text, "# Exact instructions\r\nUse trustworthy assertions.\r\n");
 		await assert.rejects(executeTool(runtime, "skill_search", { action: "search", tags: ["invented-tag"] }), /unknown.*tag/i);
+	} finally { runtime.dispose(); }
+});
+
+test("catalog reuse never reuses prior file grants or stale descriptions", async () => {
+	const skill = modelSkill("moving-guide");
+	const runtime = createRuntime({ skills: [skill] });
+	try {
+		const sourceHash = hashSkill(skill.name, skill.description);
+		writeFileSync(getProfilePaths(runtime.cwd).global, JSON.stringify({
+			catalog: { version: 1, cards: { [skill.name]: { sourceHash, tags: ["testing"], summary: "Current guidance." } } },
+		}));
+		const begin = () => runtime.fire("before_agent_start", { prompt: "Check it", systemPromptOptions: { sections: {}, skills: [skill] } });
+		for (const version of ["first", "second"]) {
+			skill.baseDir = runtime.root;
+			skill.filePath = join(runtime.root, version + ".md");
+			writeFileSync(skill.filePath, version);
+			await begin();
+			const result = await executeTool(runtime, "skill_search", { action: "load", name: skill.name });
+			assert.equal((result as { content: { text: string }[] }).content[0].text, version);
+		}
+		skill.description = "Check scope-specific state.";
+		await begin();
+		const result = await executeTool(runtime, "skill_search", { action: "search", tags: ["unclassified"] });
+		assert.match((result as { content: { text: string }[] }).content[0].text, /scope-specific state/);
+		runtime.writeConfig({ excludeSkills: [skill.name] });
+		await begin();
+		const excluded = await executeTool(runtime, "skill_search", { action: "search" });
+		assert.equal(JSON.parse((excluded as { content: { text: string }[] }).content[0].text).total, 0);
 	} finally { runtime.dispose(); }
 });
 

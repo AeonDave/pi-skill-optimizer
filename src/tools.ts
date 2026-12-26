@@ -26,6 +26,7 @@ export const CORE_TOOLS = new Set(
 		"webfetch", "websearch", "askuserquestion", "powershell", "tool_search",
 		// pi-persona and Mind describe these in their own prompt sections.
 		"delegate", "council", "flow", "intercom", "contact_supervisor", "contact_peer", "exocom_answer", "exocom_name", "agent_name", "memory", "backlog",
+		"models", "script", "monitor", "timer",
 	].map((name) => name.toLowerCase()),
 );
 
@@ -177,7 +178,7 @@ function matchesAny(name: string, patterns: readonly string[]): boolean {
 }
 
 /** Read Anthropic/Responses or nested OpenAI Chat function definitions. */
-export function getToolDefinition(value: unknown): Tool | undefined {
+function getToolDefinition(value: unknown): Tool | undefined {
 	if (!value || typeof value !== "object") return undefined;
 	const record = value as Record<string, unknown>;
 	if (typeof record.name === "string") return record as Tool;

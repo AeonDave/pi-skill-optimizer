@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { collectSkillUsageEvidence } from "../src/usage.ts";
+import { createUsageCollector } from "../src/usage.ts";
 import { appendToLatestHumanInput, extractRequestQuery, normalizeRequest } from "../src/request.ts";
 import { planSkillPrefetch, renderSkillPrefetch } from "../src/skills.ts";
 
@@ -350,7 +350,7 @@ test("a native /skill: turn counts the invoked name and the request, not the ski
 	const payload = (request?: string) => ({ messages: [{ role: "user", content: [{ type: "text", text: block(request) }] }] });
 	assert.equal(extractRequestQuery(normalizeRequest(payload("Summarize the changes"))), "release-notes\nSummarize the changes");
 	assert.equal(extractRequestQuery(normalizeRequest(payload())), "release-notes");
-	assert.deepEqual(collectSkillUsageEvidence(payload("Summarize"), ["release-notes", "database-migration"]).map(({ name }) => name), ["release-notes"]);
+	assert.deepEqual(createUsageCollector(["release-notes", "database-migration"])(payload("Summarize")).map(({ name }) => name), ["release-notes"]);
 	const quoted = `Explain this: ${block()}`;
 	assert.equal(extractRequestQuery(normalizeRequest({ messages: [{ role: "user", content: quoted }] })), quoted);
 });

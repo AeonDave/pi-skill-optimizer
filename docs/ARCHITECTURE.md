@@ -21,6 +21,11 @@ hooks execute.
 Host skill metadata is captured in `agent_start`, after every
 `before_agent_start` handler has finished editing the run's options. Search,
 exact loading and request rewriting therefore use the same final skill set.
+The immutable browser can reuse cards for identical ordered names and descriptions,
+profile snapshot and exclusions. File grants are rebuilt every turn. Native XML rows
+are parsed in the bounded catalog cache, but ownership is checked against the current
+registry on every request, before exclusions. Only a successful substitution removes
+Pi's exact adjacent file-loading preamble.
 Custom preloaded instructions remain opaque. Config refresh occurs at session
 and agent start and explicit commands; profiles and usage are session snapshots,
 refreshed by explicit commands and after init. Provider and tool hot hooks do not
@@ -162,7 +167,7 @@ tool names, descriptions and other bounded schema fields remain searchable.
 Enumerating the object's own keys still costs O(number of keys) in JavaScript.
 Property collections within budget keep their canonical key order.
 
-Selection is recalculated before each agent run. Declared tools and explicit search activations stay active within the current baseline. The optimizer observes Pi's active set, including changes made by later run-start handlers. An external removal establishes a new baseline and stops discovery of previously inactive extension tools. Additive Pi activations are retained. An unchanged active set contains no evidence of a separate permission change. Host exclusions and call-time permission checks remain authoritative.
+Selection is recalculated before each agent run. Declared tools and explicit search activations stay active within the current baseline. The optimizer observes Pi's active set, including changes made by later run-start handlers. An external removal establishes a new baseline and stops discovery of previously inactive extension tools. If only registered MCP tools disappeared because Pi hid them or made them indirect, retire just those tools. Additive Pi activations are retained, including opt-in tools enabled between session start and the first prompt. An identical loadout does not trigger a system prompt rebuild. An unchanged active set contains no evidence of a separate permission change. Host exclusions and call-time permission checks remain authoritative.
 
 Optimizer search can also reach extension tools registered with `deferred` or `codemode` exposure before an external narrowing. Native MCP tools stay under Pi's discovery and schema policy. The optimizer preserves active MCP tools and Pi's `tool_search`. Pi's native search can declare eligible deferred MCP tools, while codemode can find and call MCP schemas that Pi keeps out of provider declarations. Pi lists connecting MCP namespaces in the `codemode` section when available. Codemode waits when a script addresses a pending namespace. Optimizer search works without waiting for those connections.
 
@@ -194,7 +199,7 @@ a losslessness oracle when both parses can round the same value. Invalid Unicode
 strings also fail open. Exact recovery retains the source's original line endings;
 it does not normalize Windows output to LF.
 
-History deduplication keeps the first large successful result intact and replaces only later exact copies. Errors, images, mixed media, small results, text blocks with extra metadata, and protected evidence are never deduplicated. A recovery reference must be strictly smaller than the original even when the configured eligibility threshold is zero.
+History deduplication keeps the first large successful result intact and replaces only later exact copies. The Pi hook retains multi-block results because a text page cannot reproduce block boundaries. Errors, nested results, images, mixed media, small results, text blocks with extra metadata, and protected evidence are never deduplicated. A request-local index compares exact text first; only duplicates need a recovery digest. A recovery reference must be strictly smaller than the original even when the configured eligibility threshold is zero.
 
 The extension edits those results in Pi's `context_with_system` transcript. A model change or tool declaration between the original and the duplicate stays at its original position. This also preserves the preceding messages that a provider can reuse from its prompt cache.
 

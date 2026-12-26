@@ -1,18 +1,28 @@
 # AUTO benchmark
 
+## 3.5.0 results on Pi 1.12.0
+
+Measured on 2026-12-26 against 3.4.0 (`e6daa13`) on the same Pi host.
+For the 512-skill scripted lookup with cards, total request bytes fell from
+27,014 to 26,210 in three calls. The [local timing comparison](#cost-of-unchanged-history)
+includes registry validation and reports history processing separately.
+[SkillRet](#retrieval-on-public-skill-descriptions) aggregate retrieval counts
+were unchanged. Earlier live-provider trials below are historical, not new
+3.5.0 measurements.
+
 ## Complete first request
 
-`npm run bench:request` launches the actual Pi CLI (1.11.0 here) against a loopback provider.
+`npm run bench:request` launches the actual Pi CLI (1.12.0 here) against a loopback provider.
 The three runs use the same skill files, working directory, model, host tools and user
 message. The server counts the complete HTTP body, including tool declarations.
 The third run adds synthetic topic cards to the isolated optimizer profile.
 
 | Installed skills | Stock Pi | Optimizer defaults | With prepared cards |
 | ---: | ---: | ---: | ---: |
-| 1 | 6,226 B | 8,176 B | 8,176 B |
-| 8 | 8,487 B | 8,995 B | 8,369 B |
-| 128 | 47,395 B | 16,025 B | 8,382 B |
-| 512 | 172,195 B | 17,787 B | 8,382 B |
+| 1 | 6,226 B | 7,908 B | 7,908 B |
+| 8 | 8,487 B | 8,727 B | 8,101 B |
+| 128 | 47,395 B | 15,757 B | 8,114 B |
+| 512 | 172,195 B | 17,519 B | 8,114 B |
 
 Measured on Windows with Node 26.3.0. Temporary path length affects byte counts.
 The declared tools alone occupy 2,841 B with stock Pi and 4,582 B with the plugin
@@ -33,14 +43,16 @@ request body, tool schema and repeated message up to that answer.
 
 | Skills | Stock Pi | Default optimizer | Prepared topic cards |
 | ---: | ---: | ---: | ---: |
-| 1 | 13,111 B · 2 requests | 16,943 B · 2 | 16,943 B · 2 |
-| 8 | 17,633 B · 2 | 19,673 B · 2 | 17,329 B · 2 |
-| 128 | 95,449 B · 2 | 33,733 B · 2 | 27,014 B · 3 |
-| 512 | 345,049 B · 2 | 37,257 B · 2 | 27,014 B · 3 |
+| 1 | 13,111 B · 2 requests | 16,407 B · 2 | 16,407 B · 2 |
+| 8 | 17,633 B · 2 | 19,137 B · 2 | 16,793 B · 2 |
+| 128 | 95,449 B · 2 | 33,197 B · 2 | 26,210 B · 3 |
+| 512 | 345,049 B · 2 | 36,721 B · 2 | 26,210 B · 3 |
 
-These are reproducible transport measurements on Windows, Node 26.3.0, Pi 1.11.0. On this
-128-skill task, cards reduced the first request by 48% relative to the default
-index. The extra browse brought the saving over the completed task down to 20%.
+These are reproducible transport measurements on Windows, Node 26.3.0, Pi 1.12.0. On this
+128-skill task, cards reduced the first request by 49% relative to the default
+index. The extra browse brought the saving over the completed task down to 21%.
+Compared with optimizer 3.4.0 on the same host, removing Pi's superseded
+file-loading instructions saved 268 bytes per request in these fixtures.
 The script follows a successful path on its first try. It measures the cost of
 that path and leaves discovery accuracy and billing to separate evaluations.
 
@@ -151,20 +163,36 @@ This opt-in script streams the public test files, checks both SHA-256 digests
 and keeps no dataset on disk. To compare against 3.2.4, run the same script
 in a checkout of `4b475e2`. The ranking code never sees the expected IDs.
 
+Version 3.5.0 was compared with 3.4.0 (`e6daa13`) on these same public inputs.
+All reported aggregate retrieval counts matched, including the 1,878 queries
+with complete prefetch coverage. The dataset has no generated profile or usage
+prior, so cluster order and off-topic rescue are covered by separate regression
+tests, not this comparison.
+
 ## Cost of unchanged history
 
-`npm run bench:perf` replays the same 400-skill request with zero or 256
-unchanged tool results of 24,000 characters each. Median time over 30 warm
-runs on Windows x64, Node 26.3.0, using the same script for both revisions.
+`npm run bench:perf` now supplies the actual registry rows to `optimizePayload`.
+It also measures history deduplication separately and delivers usage events one
+message at a time as Pi does. The former benchmark skipped registry checks,
+did not call the deduplicator, and scanned usage as a single batch.
 
-| History | 3.2.4 | Counting changes only |
-|---|---:|---:|
-| Empty | 0.62 ms | 0.53 ms |
-| 6,144,000 characters of tool output | 18.00 ms | 0.63 ms |
+| Local work | 3.4.0 | 3.5.0 |
+| --- | ---: | ---: |
+| Catalog, 284 skills | 5.01 ms | 0.96 ms |
+| Catalog, 2,000 skills | 29.98 ms | 5.75 ms |
+| Catalog, 400 skills, empty tool history | 5.59 ms | 0.94 ms |
+| Catalog, 400 skills, 256 unchanged results | 5.69 ms | 1.15 ms |
+| Deduplication, 256 unique 24,000-character results | 8.05 ms | 0.43 ms |
+| Same history plus 20 exact copies | 14.31 ms | 7.09 ms |
+| Usage, 500 skills and 200 delivered messages | 20.20 ms | 1.17 ms |
 
-Both reported 111,775 characters saved, checked against the serialized request.
-This measures the local catalog transformation only. Provider response time,
-history deduplication and cache hit rates are outside the measurement.
+Windows x64, Node 26.3.0, Pi 1.12.0. Median of three paired runs of the
+updated fixture. Each catalog and deduplication row uses the median of 30
+warm samples per run. Usage is the mean of ten passes per run including
+matcher setup. For the `e6daa13` checkout, replace the collector factory with
+a call to its `collectSkillUsageEvidence([message], names)` per event. Its
+third usage run exceeded the new 25 ms gate (27.14 ms); all three updated
+runs passed. Timings are local, not provider latency or cache hits.
 
 ## Live model skill selection
 
@@ -650,7 +678,7 @@ npm run bench:output
 `npm run bench:ranking` compares BM25F-only, AUTO without fuzzy and full AUTO on
 a small hand-authored synthetic fixture. It is a component diagnostic, not a
 held-out relevance benchmark. [Current rationale and diagnostic results](docs/RANKING.md).
-`npm run bench:perf` reports runtime/platform, cold latency and 30 warm samples
+`npm run bench:perf` reports runtime/platform, first-call latency and 30 warm samples
 (mean, p50, p95) at 284 and 2,000 skills. These are request-preparation timings,
 not model, startup or terminal-redraw timings.
 

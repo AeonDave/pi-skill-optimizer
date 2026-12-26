@@ -126,7 +126,7 @@ test("a persona restriction made before a resume is not undone", async () => {
 
 test("AUTO never defers the tools a Persona supervisor works through, nor anything in a delegated worker", async () => {
 	await harness(async (h) => {
-		const companions = ["delegate", "council", "flow", "intercom", "contact_supervisor", "contact_peer", "exocom_answer", "exocom_name", "agent_name", "memory", "backlog"];
+		const companions = ["delegate", "council", "flow", "intercom", "contact_supervisor", "contact_peer", "exocom_answer", "exocom_name", "agent_name", "memory", "backlog", "todo", "models", "script", "monitor", "timer"];
 		let session = await h.open(h.manager(), companions.map((name) => tool(name, "Companion control")));
 		await h.say(session, invoices);
 		for (const name of companions) assert.ok(session.getActiveToolNames().includes(name), name);
@@ -136,6 +136,23 @@ test("AUTO never defers the tools a Persona supervisor works through, nor anythi
 		session = await h.open(h.manager());
 		await h.say(session, invoices);
 		assert.ok(session.getActiveToolNames().includes("weather_forecast"), "a worker's tools are part of its saved contract");
+		await h.close(session);
+	});
+});
+
+test("an opt-in tool enabled between session start and the first prompt survives resume", async () => {
+	await harness(async (h) => {
+		const extra = [tool("chart_export", "Export a rendered chart", false)];
+		const manager = h.manager();
+		let session = await h.open(manager, extra);
+		session.setActiveToolsByName([...session.getActiveToolNames(), "chart_export"]);
+		await h.say(session, invoices);
+		const initiallyDeclared = session.getActiveToolNames().includes("chart_export");
+		await h.close(session);
+		session = await h.open(SessionManager.open(manager.getSessionFile()!), extra);
+		await h.say(session, "Export a rendered chart.");
+		assert.ok(session.getActiveToolNames().includes("chart_export"), "Pi must be able to restore the explicit activation");
+		assert.ok(initiallyDeclared);
 		await h.close(session);
 	});
 });

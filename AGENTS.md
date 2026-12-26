@@ -4,9 +4,9 @@
 
 Pi extension that reduces repeated request tokens through one AUTO discovery contract, dynamic tool activation, and recoverable tool-output reduction. TypeScript is loaded by Pi through jiti without a build step.
 
-Runtime floor: Pi 1.11.0 and Node.js 22.19, matching Pi. Use current Pi APIs; do not add shims for older runtimes. Reading existing user profiles is a data-preservation requirement, not a promise of support for old Pi versions.
+Runtime floor: Pi 1.12.0 and Node.js 22.19, matching Pi. Use current Pi APIs; do not add shims for older runtimes. Reading existing user profiles is a data-preservation requirement, not a promise of support for old Pi versions.
 
-Development host packages and integration tests currently target Pi 1.11.0. Keep all three Pi development packages aligned and use the host's TypeBox version. Wildcard peers remain host-provided.
+Development host packages and integration tests currently target Pi 1.12.0. Keep all three Pi development packages aligned and use the host's TypeBox version. Wildcard peers remain host-provided.
 
 ## Package distribution
 

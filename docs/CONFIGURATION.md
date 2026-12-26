@@ -4,8 +4,8 @@
 
 ## Installation and updates
 
-Requires Pi 1.11.0 and Node.js 22.19 or newer. Development packages and host
-integration tests target Pi 1.11.0. Pi supplies the runtime libraries.
+Requires Pi 1.12.0 and Node.js 22.19 or newer. Development packages and host
+integration tests target Pi 1.12.0. Pi supplies the runtime libraries.
 
 ```bash
 pi install npm:@aeondave/pi-skill-optimizer
@@ -14,7 +14,7 @@ pi install npm:@aeondave/pi-skill-optimizer
 | Need | Command |
 | --- | --- |
 | Install only in this project | `pi install -l npm:@aeondave/pi-skill-optimizer` |
-| Pin version 3.4.0 | `pi install npm:@aeondave/pi-skill-optimizer@3.4.0` |
+| Pin version 3.5.0 | `pi install npm:@aeondave/pi-skill-optimizer@3.5.0` |
 | Update an unpinned install | `pi update npm:@aeondave/pi-skill-optimizer` |
 
 Restart Pi after installing or updating, then run `/skill-optimizer` to inspect
@@ -132,7 +132,7 @@ Ownership is decided per result:
 | Pi-native truncation with continuation or a full-output file | Pi handles recovery |
 | Already reduced output | No second reduction |
 
-RTK never changes skill discovery or dynamic tool activation.
+RTK markers in shell output indicate a previously handled result. A literal `[rtk]` in a file or web page is ordinary text. Explicit result metadata still takes precedence. RTK never changes skill discovery or dynamic tool activation.
 
 ## Telemetry and persistence
 
@@ -141,6 +141,8 @@ Provider telemetry records only authoritative usage fields:
 ```text
 requests, input, output, cacheRead, cacheWrite, totalCost
 ```
+
+If `usage.json` cannot be read, the optimizer reports the usage problem separately and keeps the readable profile and catalog. After fixing the file, run `/skill-optimizer` to refresh it. Savings from context preparation are queued until a response, tool result, status check or session shutdown, so a busy statistics lock cannot delay the first request.
 
 AUTO does not infer cache hits from stable bytes. Characters, UTF-8 bytes, provider tokens, and cost remain separate metrics.
 

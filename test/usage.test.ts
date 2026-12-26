@@ -4,13 +4,28 @@ import { DEFAULT_CONFIG } from "../src/config.ts";
 import { optimizePayload } from "../src/optimize.ts";
 import {
 	buildUsagePrior,
-	collectSkillUsageEvidence,
+	createUsageCollector,
 	mergeUsageStats,
 	normalizeUsageFile,
 	pruneUsageStats,
 	recordSkillUsage,
 	scoreSkillUsage,
 } from "../src/usage.ts";
+
+function collectSkillUsageEvidence(payload: unknown, names: readonly string[]) {
+	return createUsageCollector(names)(payload);
+}
+
+test("a prepared collector owns its skill list and does not leak evidence across messages", () => {
+	const names = ["alpha", "c++"];
+	const collect = createUsageCollector(names);
+	names.splice(0, 2, "beta");
+	for (let i = 0; i < 2; i++) {
+		assert.deepEqual(collect([{ role: "user", content: "Use alpha and c++." }]).map(x => x.name), ["alpha", "c++"]);
+		assert.deepEqual(collect([{ role: "user", content: "Use beta only." }]), []);
+		assert.deepEqual(collect([{ role: "toolResult", content: "alpha" }]), []);
+	}
+});
 
 test("usage records preserve prototype-colliding skill names without inherited counts", () => {
 	const names = ["constructor", "toString", "__proto__"];

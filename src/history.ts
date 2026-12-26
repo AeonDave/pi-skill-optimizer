@@ -1,7 +1,7 @@
 /** Pure, view-only deduplication of repeated large tool-result text. */
 
 import { createHash } from "node:crypto";
-import { isKnownReducedOutput, outputOwner, protectedEvidenceLines } from "./output.ts";
+import { isKnownReducedOutput, isRtkSummary, outputOwner, protectedEvidenceLines } from "./output.ts";
 
 export interface HistoryToolResult {
 	content: unknown;
@@ -42,39 +42,31 @@ export interface HistoryDedupResult<T extends HistoryToolResult> {
 
 interface TextualContent {
 	text: string;
-	fingerprint: string;
-	replace: (reference: string) => unknown;
+	// Separate keys for strings, one text block, and exact multi-block layouts.
+	blocks?: string[];
+}
+
+interface HistoryCandidate {
+	content: unknown;
+	reference?: string;
 }
 
 export const DEFAULT_HISTORY_DEDUP_MIN_BYTES = 4_096;
 const HISTORY_REF_PREFIX = "htr:";
 
 function textContent(content: unknown): TextualContent | undefined {
-	if (typeof content === "string") {
-		return {
-			text: content,
-			fingerprint: `string\0${content}`,
-			replace: (reference) => reference,
-		};
-	}
-	if (!Array.isArray(content) || content.length === 0) return undefined;
-	const blocks: Array<Record<string, unknown> & { type: string; text: string }> = [];
+	if (typeof content === "string") return { text: content };
+	if (!Array.isArray(content) || !content.length) return undefined;
+	const blocks: string[] = [];
 	for (const value of content) {
 		if (!value || typeof value !== "object") return undefined;
-		const block = value as Record<string, unknown>;
-		// Text equality cannot prove that annotations, citations, or other block
-		// metadata are interchangeable. Keep those results completely verbatim.
-		if (Reflect.ownKeys(block).some((key) => key !== "type" && key !== "text")
-			|| Object.getOwnPropertyDescriptor(block, "type")?.value !== "text"
-			|| typeof Object.getOwnPropertyDescriptor(block, "text")?.value !== "string") return undefined;
-		blocks.push(block as Record<string, unknown> & { type: string; text: string });
+		// Equality of the text cannot establish equality of citations or annotations.
+		const text = Object.getOwnPropertyDescriptor(value, "text")?.value;
+		if (typeof text !== "string" || Object.getOwnPropertyDescriptor(value, "type")?.value !== "text"
+			|| Reflect.ownKeys(value).length !== 2) return undefined;
+		blocks.push(text);
 	}
-	const texts = blocks.map((block) => block.text);
-	return {
-		text: texts.join("\n"),
-		fingerprint: `blocks\0${JSON.stringify(texts)}`,
-		replace: (reference) => [{ ...blocks[0], text: reference }],
-	};
+	return { text: blocks.length === 1 ? blocks[0] : blocks.join("\n"), blocks };
 }
 
 function artifactId(fingerprint: string): string {
@@ -104,7 +96,11 @@ export function deduplicateToolResultHistory<T extends HistoryToolResult>(
 		&& options.maxArtifacts >= 0
 		? Math.floor(options.maxArtifacts)
 		: Number.POSITIVE_INFINITY;
-	const firstById = new Map<string, HistoryArtifact | null>();
+	// Key the common cases by the original string, not a serialized copy. Only
+	// multi-block results require serialization to preserve block boundaries.
+	const strings = new Map<string, HistoryCandidate | null>();
+	const singles = new Map<string, HistoryCandidate | null>();
+	const multiples = new Map<string, HistoryCandidate | null>();
 	const usedArtifacts = new Map<string, HistoryArtifact>();
 	let remainingCapacity = maxArtifacts - retainedIds.size;
 	let next: T[] | undefined;
@@ -112,41 +108,43 @@ export function deduplicateToolResultHistory<T extends HistoryToolResult>(
 
 	for (let index = 0; index < results.length; index++) {
 		const result = results[index];
-		if (result.isError === true || result.is_error === true || outputOwner(result.details)) continue;
+		if (result.parentToolCallId !== undefined
+			|| result.isError === true || result.is_error === true || outputOwner(result.details)) continue;
 		const extracted = textContent(result.content);
 		if (!extracted) continue;
 		// UTF-8 hashing would replace them and create ambiguous recovery handles.
 		if (!extracted.text.isWellFormed()) continue;
 		const bytes = Buffer.byteLength(extracted.text, "utf8");
 		if (bytes < minBytes) continue;
-		const id = artifactId(extracted.fingerprint);
-		const first = firstById.get(id);
+		const { text, blocks } = extracted;
+		const tool = typeof result.toolName === "string" ? result.toolName : undefined;
+		if (isRtkSummary(text, tool)) continue;
+		const seen = !blocks ? strings : blocks.length === 1 ? singles : multiples;
+		const key = seen === multiples ? JSON.stringify(blocks) : text;
+		const first = seen.get(key);
 		if (first === null) continue;
 		if (!first) {
-			firstById.set(id, { id, content: result.content, text: extracted.text, bytes });
+			seen.set(key, { content: result.content });
 			continue;
 		}
-		// A matching digest is not itself proof of exact string equality.
-		if (first.text !== extracted.text) continue;
-		const reference = referenceText(id);
-		// A configurable low threshold is eligibility, never permission to expand
-		// small results (or recursively replace their already compact references).
-		if (Buffer.byteLength(reference, "utf8") >= bytes) continue;
-		if (!usedArtifacts.has(id)) {
+		if (!first.reference) {
+			// Keep the established handle format; hash only proven duplicates.
+			const id = artifactId(blocks ? `blocks\0${seen === multiples ? key : JSON.stringify(blocks)}` : `string\0${text}`);
 			const retained = retainedIds.has(id);
-			if (!retained && remainingCapacity <= 0) continue;
-			// Only a prospective replacement needs the expensive line scan. Cache
-			// refusals too so repeated diagnostic output is checked just once.
-			if (isKnownReducedOutput(first.text) || protectedEvidenceLines(first.text, options.protectedPatterns, 1).length > 0) {
-				firstById.set(id, null);
+			const reference = referenceText(id);
+			if (usedArtifacts.has(id) || (!retained && remainingCapacity <= 0)
+				|| Buffer.byteLength(reference) >= bytes || isKnownReducedOutput(text, tool)
+				|| protectedEvidenceLines(text, options.protectedPatterns, 1).length) {
+				seen.set(key, null);
 				continue;
 			}
-			usedArtifacts.set(id, first);
+			first.reference = reference;
+			usedArtifacts.set(id, { id, content: first.content, text, bytes });
 			if (!retained) remainingCapacity--;
 		}
 
-		if (!next) next = results.slice() as T[];
-		next[index] = { ...result, content: extracted.replace(reference) };
+		next ??= results.slice();
+		next[index] = { ...result, content: blocks ? [{ type: "text", text: first.reference }] : first.reference };
 		duplicates += 1;
 	}
 

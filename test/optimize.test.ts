@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { formatSkillsForPrompt, type Skill as PiSkill } from "@earendil-works/pi-coding-agent";
 
 import { renderTagDirectory, type CatalogMetadata } from "../src/catalog.ts";
 import { DEFAULT_CONFIG } from "../src/config.js";
@@ -365,6 +366,83 @@ test("critical skills are selected independently from weak lexical evidence", ()
     }),
   );
   assert.equal(result.selected.includes("incident-response"), true);
+});
+
+function nativePromptFixture() {
+  const baseDir = "/private/skills/database-migration";
+  const filePath = `${baseDir}/SKILL.md`;
+  const description = "Plan PostgreSQL schema migrations, including validation and rollback. ".repeat(12).trim();
+  const skills: PiSkill[] = [{
+    name: "database-migration", description, filePath, baseDir, disableModelInvocation: false,
+    sourceInfo: { path: filePath, source: "cli", scope: "temporary", origin: "top-level" },
+  }];
+  const skillSources = skills.map((skill) => ({ name: skill.name, description: skill.description, location: skill.filePath }));
+  return { skills, skillSources };
+}
+
+test("Pi's exact adjacent skills preamble is replaced without changing other prompt text or depending on the query", () => {
+  const { skills, skillSources } = nativePromptFixture();
+  for (const reader of ["read", "bash", "indirect"] as const) {
+    const formatted = formatSkillsForPrompt(skills, reader).trim();
+    const preamble = formatted.slice(0, formatted.indexOf("<available_skills>"));
+    const prefix = `<project_instructions>\n${preamble}</project_instructions>\n\n<skills>\n`;
+    const suffix = "\n</skills>\n\n<cwd>/keep/me</cwd>";
+    const system = prefix + formatted + suffix;
+    const optimize = (content: string) => optimizePayload({ system, messages: [{ role: "user", content }] }, { ...DEFAULT_CONFIG, skillSources });
+    const relevant = optimize("Plan a PostgreSQL schema rollback");
+    assert.equal(relevant.catalogOutcome.mode, "replaced", reader);
+    assert.equal(relevant.next.system, optimize("hello there").next.system, reader);
+    assert.ok(relevant.next.system.startsWith(prefix), reader);
+    assert.ok(relevant.next.system.endsWith(suffix), reader);
+    const replacedSection = relevant.next.system.slice(prefix.length, -suffix.length);
+    assert.match(replacedSection, /<available_skills>\n<!--skill-optimizer:auto:v2-->/);
+    assert.match(replacedSection, /skill_search/);
+    assert.doesNotMatch(replacedSection, /load a skill's file|relative paths|<location>/i, reader);
+    assert.equal(relevant.baseRemovedChars, system.length - relevant.next.system.length);
+  }
+});
+
+test("native fallback, nonadjacent instructions and non-Pi wording survive catalog rewriting", () => {
+  const { skills, skillSources } = nativePromptFixture();
+  const native = formatSkillsForPrompt(skills, "read").trim();
+  const foreign = formatSkillsForPrompt([{ ...skills[0]!, filePath: "/foreign/SKILL.md" }], "read").trim();
+  const options = { ...DEFAULT_CONFIG, skillSources };
+  const mixed = optimizePayload({ system: `${native}\n\n${foreign}` }, options);
+  assert.equal(mixed.catalogOutcome.mode, "replaced");
+  assert.ok(mixed.next.system.endsWith(`\n\n${foreign}`), "a mismatched block must retain its own preamble and paths");
+
+  for (const edited of [
+    native.replace("specific tasks.", "our tasks."),
+    native.replace("\n\n<available_skills>", "\n\n\n<available_skills>"),
+    `Quoted: ${native}`,
+  ]) {
+    const start = edited.indexOf("<available_skills>");
+    const result = optimizePayload({ system: edited }, options);
+    assert.equal(result.catalogOutcome.mode, "replaced");
+    assert.ok(result.next.system.startsWith(`${edited.slice(0, start)}<available_skills>`));
+  }
+
+  // Even the same input and source objects must be revalidated on a later request.
+  const payload = { system: native };
+  assert.equal(optimizePayload(payload, options).catalogOutcome.mode, "replaced");
+  skillSources[0]!.location = "/changed-registry/SKILL.md";
+  const rejected = optimizePayload(payload, options);
+  assert.deepEqual(rejected.catalogOutcome, { mode: "native", reason: "registry-mismatch" });
+  assert.equal(rejected.next, payload);
+});
+
+test("cached XML never skips excluded or duplicate rows during registry validation", () => {
+  const { skills, skillSources } = nativePromptFixture();
+  const valid = formatSkillsForPrompt(skills);
+  const foreign = formatSkillsForPrompt([...skills, { ...skills[0], filePath: "/foreign/SKILL.md" }]);
+  const options = { ...DEFAULT_CONFIG, skillSources, excludeSkills: ["database-*"] };
+  for (let i = 0; i < 2; i++) {
+    assert.equal(optimizePayload({ system: valid }, options).catalogOutcome.mode, "replaced");
+    const payload = { system: foreign };
+    const refused = optimizePayload(payload, options);
+    assert.equal(refused.next, payload);
+    assert.equal(refused.catalogOutcome.reason, "registry-mismatch");
+  }
 });
 
 test("explicit exclusions are the only way to remove a skill name", () => {

@@ -155,7 +155,7 @@ test("real Pi loader/runner handles offline status, audit, search and verbatim s
 			{ role: "toolResult", toolCallId: "load-guidance", content: [{ type: "text", text: longGuidance }], isError: false },
 			{
 				role: "system", content: "additional instructions",
-				sections: { skills: systemCatalog, retained: "second system section" },
+				sections: { skills: formatSkillsForPrompt(skills, "bash"), retained: "second system section" },
 				toolsAdded: [{ name: "bash", description: "Run a command", parameters: { type: "object" } }],
 				timestamp: 2,
 			},
@@ -173,12 +173,14 @@ test("real Pi loader/runner handles offline status, audit, search and verbatim s
 		const transformedSystem = transformedMessages[0] as { role: string; content?: unknown; sections?: Record<string, unknown>; toolsAdded?: unknown; timestamp?: number };
 		assert.equal(transformedSystem.role, "system", "the leading system message must be preserved");
 		assert.match(String(transformedSystem.sections?.skills), /skill-optimizer:auto:v2/);
+		assert.doesNotMatch(String(transformedSystem.sections?.skills), /load a skill's file|relative paths|<location>/i);
 		assert.equal(transformedSystem.sections?.cwd, "<cwd>/workspace</cwd>");
 		assert.equal(transformedSystem.sections?.retained, "keep this section");
 		assert.deepEqual(transformedSystem.toolsAdded, rawMessages[0].toolsAdded);
 		assert.equal(transformedSystem.timestamp, 1);
 		const additionalSystem = transformedMessages.filter((message) => message.role === "system")[1] as { sections?: Record<string, unknown>; toolsAdded?: unknown; timestamp?: number };
 		assert.match(String(additionalSystem.sections?.skills), /skill-optimizer:auto:v2/);
+		assert.doesNotMatch(String(additionalSystem.sections?.skills), /load a skill's file|relative paths|<location>/i);
 		assert.equal(additionalSystem.sections?.retained, "second system section");
 		assert.deepEqual(additionalSystem.toolsAdded, rawMessages[8].toolsAdded);
 		assert.equal(additionalSystem.timestamp, 2);
@@ -308,11 +310,12 @@ test("real Pi loader/runner handles offline status, audit, search and verbatim s
 		await runner.emitBeforeAgentStart({ messageType: "user", prompt: "設計を見直してください" }, { cwd: root, skills: taggedSkills });
 		await runner.emit({ type: "agent_start" });
 		const taggedMessages = [
-			{ role: "system", content: "base instructions", sections: { skills: `<available_skills><skill><name>repo-guidance</name><description>${taggedSkills[0]!.description}</description><location>${filePath}</location></skill></available_skills>` }, timestamp: 3 },
+			{ role: "system", content: "base instructions", sections: { skills: `<skills>\n${formatSkillsForPrompt(taggedSkills, "indirect").trim()}\n</skills>` }, timestamp: 3 },
 			{ role: "user", content: "設計を見直してください" },
 		];
 		const taggedContext = await runner.emitContext(taggedMessages as never) as typeof taggedMessages;
 		assert.match(String(taggedContext[0]!.sections?.skills), /skill-optimizer:auto:v2/, "small catalog: the stable all-name index replaces the block (Q4-B); substitution reached the section");
+		assert.doesNotMatch(String(taggedContext[0]!.sections?.skills), /load a skill's file|relative paths|<location>/i);
 		assert.deepEqual(taggedContext[1], taggedMessages[1], "tag mode must not append an acknowledgment-inducing prefetch");
 		const browsed = await search.execute("tag-browse", { action: "search", tags: ["architecture"], query: "設計を見直してください" });
 		assert.ok(JSON.stringify(browsed.content).includes("repo-guidance"));
@@ -703,8 +706,12 @@ test("catalog substitution reaches the provider payload when another extension f
 		const head = String(rewritten.messages[0]?.content ?? "");
 		assert.match(head, /skill-optimizer:tags:v1/, "the request-time pass must restore the directory in the provider payload");
 		assert.match(head, /<skill_directory/, "the payload must carry the tag directory");
-		assert.doesNotMatch(head, /<available_skills/, "the native skill catalog must not reach the model");
+		assert.doesNotMatch(head, /<available_skills|load a skill's file|relative paths|<location>/i, "only the optimized skill instructions must reach the model");
 		assert.match(head, /\[companion injection\]/, "the companion's forced text must be preserved");
+		const sectionStart = forced.indexOf(nativeSection);
+		assert.ok(sectionStart >= 0, "the real Pi skills section must be in the forced prompt");
+		assert.ok(head.startsWith(`${forced.slice(0, sectionStart)}<skills>\n`));
+		assert.ok(head.endsWith(`\n</skills>${forced.slice(sectionStart + nativeSection.length)}`));
 		assert.deepEqual(rewritten.messages.slice(1), providerPayload.messages.slice(1), "only the leading system message may change");
 		assert.deepEqual(errors, []);
 

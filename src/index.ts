@@ -1,6 +1,6 @@
 import { statSync } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
-import type { BeforeAgentStartEvent, ContextWithSystemEvent, ExtensionAPI, ExtensionCommandContext, ExtensionContext, Skill as PiSkill } from "@earendil-works/pi-coding-agent";
+import type { BeforeAgentStartEvent, ContextWithSystemEvent, ExtensionAPI, ExtensionCommandContext, ExtensionContext, Skill as PiSkill, ToolInfo } from "@earendil-works/pi-coding-agent";
 import { getCurrentSystemMessage, type UserMessage } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { CATALOG_TAGS, createSkillCatalogBrowser } from "./catalog.ts";
@@ -101,7 +101,7 @@ import {
 } from "./tools.ts";
 import {
 	buildUsagePrior,
-	collectSkillUsageEvidence,
+	createUsageCollector,
 	mergeUsageStats,
 	pruneUsageStats,
 	recordSkillUsage as updateSkillUsage,
@@ -124,13 +124,13 @@ const PROTECTED_RUNTIME_TOOLS = ["skill_search", "optimizer_tool_search", "retri
 const RESOLVER_RESULT_TOOLS = new Set<string>([...PROTECTED_RUNTIME_TOOLS, "tool_search"]);
 const NATIVE_MCP_TOOLS = ["mcp__", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"] as const;
 
-function isExtensionSearchableTool(tool: { name: string; exposure?: string }): boolean {
-	// Pi owns MCP activation, including tools whose schemas it keeps callable only from scripts.
-	return !tool.name.startsWith(NATIVE_MCP_TOOLS[0]) && (tool.exposure === "deferred" || tool.exposure === "codemode");
+function isMcpTool(name: string): boolean {
+	return name.startsWith(NATIVE_MCP_TOOLS[0]) || NATIVE_MCP_TOOLS.some(resource => resource === name);
 }
 
-function isHostHiddenTool(tool: object): boolean {
-	return "exposure" in tool && tool.exposure === "hidden";
+function isExtensionSearchableTool(tool: ToolInfo): boolean {
+	// Pi owns MCP activation, including tools whose schemas it keeps callable only from scripts.
+	return !isMcpTool(tool.name) && (tool.exposure === "deferred" || tool.exposure === "codemode");
 }
 
 type ConfigRecord = ReturnType<typeof getConfig>;
@@ -155,6 +155,7 @@ interface RuntimeSnapshot {
 	usage: SkillUsageStats;
 	profileKey: string;
 	usagePath: string;
+	usageProblem?: string;
 	initReadiness?: { catalogKey: string; value: InitReadiness };
 }
 
@@ -261,6 +262,7 @@ function removalPreview(names: readonly string[]): string {
 function prepareTurnSkills(skills: readonly PiSkill[], state: RuntimeSnapshot) {
 	return {
 		registry: createSkillRegistry(skills),
+		collectUsage: createUsageCollector(skills.map(({ name }) => name)),
 		sources: skills.map(({ name, description, filePath }) => ({ name, description, location: filePath })),
 		usagePrior: currentUsagePrior(state),
 	};
@@ -354,13 +356,14 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 	// Retain the mutable host options: a later before_agent_start handler may own
 	// or replace sections. Read them when requests are shaped, after all start handlers.
 	let systemPromptOptions: BeforeAgentStartEvent["systemPromptOptions"] | undefined;
-	let catalogBrowserCache: { registry: SkillRegistry; profile: SkillOptimizerProfile; exclusions: string; browser: ReturnType<typeof createSkillCatalogBrowser> } | undefined;
+	let catalogBrowserCache: { skills: SkillRegistry["skills"]; profile: SkillOptimizerProfile; exclusions: string; browser: ReturnType<typeof createSkillCatalogBrowser> } | undefined;
 	const clearSkillRegistry = (): void => {
 		turnSkills = undefined;
 		catalogBrowserCache = undefined;
 	};
 	let permittedToolNames: Set<string> | undefined;
 	let lastObservedActiveNames: ReadonlySet<string> | undefined;
+	const directMcpNames = new Set<string>();
 	let externallyNarrowed = false;
 	const deactivatedToolNames = new Set<string>();
 	const searchableToolNames = new Set<string>();
@@ -399,13 +402,22 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 	let frozenUsageHints: string[] | undefined;
 	const getCatalogBrowser = (state: RuntimeSnapshot, registry: SkillRegistry): ReturnType<typeof createSkillCatalogBrowser> => {
 		const exclusions = JSON.stringify(state.config.excludeSkills);
-		if (catalogBrowserCache?.registry === registry && catalogBrowserCache.profile === state.profile && catalogBrowserCache.exclusions === exclusions) {
-			return catalogBrowserCache.browser;
+		// Registry rows are frozen copies without paths. Reuse card preparation
+		// across turns, never the grants or loaders from a previous turn.
+		const cached = catalogBrowserCache;
+		if (cached && cached.profile === state.profile && cached.exclusions === exclusions) {
+			const rows = registry.skills;
+			if (rows === cached.skills) return cached.browser;
+			if (rows.length === cached.skills.length && rows.every((row, i) =>
+				row.name === cached.skills[i].name && row.description === cached.skills[i].description)) {
+				cached.skills = rows;
+				return cached.browser;
+			}
 		}
 		const isExcluded = createSkillExclusionMatcher(state.config.excludeSkills);
 		const skills = state.config.excludeSkills.length ? registry.skills.filter((skill) => !isExcluded(skill.name)) : registry.skills;
 		const browser = createSkillCatalogBrowser(skills, state.profile.catalog);
-		catalogBrowserCache = { registry, profile: state.profile, exclusions, browser };
+		catalogBrowserCache = { skills: registry.skills, profile: state.profile, exclusions, browser };
 		return browser;
 	};
 	// Decayed usage top names, filtered to loadable catalog entries, frozen on first use.
@@ -526,15 +538,20 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 				profile,
 				globalStoredProfile,
 				...(projectStoredProfile ? { projectStoredProfile } : {}),
-				usage: loadUsageFile(usagePath),
+				usage: {},
 				profileKey: `${profilePaths.global}::${profilePaths.project}`,
 				usagePath,
 			};
-			const originalUsageSize = Object.keys(candidate.usage).length;
-			const pruned = pruneUsageStats(candidate.usage, usagePruneOptions(candidate));
-			candidate.usage = pruned;
-			if (Object.keys(pruned).length < originalUsageSize) {
-				candidate.usage = pruneUsageFile(usagePath, usagePruneOptions(candidate));
+			// Optional usage evidence cannot invalidate a readable profile. Retry on
+			// explicit refresh, not on every provider call or tool event.
+			try {
+				const usage = loadUsageFile(usagePath);
+				const pruneOptions = usagePruneOptions(candidate);
+				candidate.usage = pruneUsageStats(usage, pruneOptions);
+				if (candidate.usage !== usage) candidate.usage = pruneUsageFile(usagePath, pruneOptions);
+			} catch (error) {
+				candidate.usageProblem = `${usagePath}: ${(error as Error).message}`;
+				if (!force) ctx.ui.notify(`skill-optimizer: usage unavailable (${candidate.usageProblem})`, "warning");
 			}
 			// Explicit profile refreshes must retain usage not yet committed by this process.
 			const pending = pendingUsage.get(usagePath);
@@ -637,10 +654,14 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 	const flushUsage = (ctx?: ExtensionContext): void => {
 		for (const [path, delta] of pendingUsage) {
 			try {
-				const options = snapshot && snapshot.usagePath === path ? usagePruneOptions(snapshot) : undefined;
+				// A failed profile read means the list of protected names is unknown.
+				const options = retryAfter === 0 && snapshot?.usagePath === path ? usagePruneOptions(snapshot) : undefined;
 				const saved = saveUsageDelta(path, delta, options);
 				pendingUsage.delete(path);
-				if (snapshot?.usagePath === path) snapshot.usage = saved;
+				if (snapshot?.usagePath === path) {
+					snapshot.usage = saved;
+					snapshot.usageProblem = undefined;
+				}
 			} catch (error) {
 				ctx?.ui.notify(`skill-optimizer: usage flush failed (${(error as Error).message})`, "warning");
 			}
@@ -697,12 +718,20 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		return active;
 	};
 
-	const observeExternalToolSelection = (activeNames: ReadonlySet<string>): void => {
+	const observeExternalToolSelection = (activeNames: ReadonlySet<string>, tools?: readonly ToolInfo[]): void => {
 		const previous = lastObservedActiveNames;
 		lastObservedActiveNames = activeNames;
 		if (!previous) return;
 
-		const narrowed = [...previous].some((name) => !activeNames.has(name));
+		const missing = [...previous].filter(name => !activeNames.has(name));
+		// Pi retires MCP tools by re-registering them as hidden. That lifecycle
+		// event is not a new allowlist. Any unexplained removal still narrows it.
+		const retired = missing.length ? new Set((tools ?? pi.getAllTools())
+			.filter(tool => isMcpTool(tool.name) && (tool.exposure === "hidden"
+				|| (directMcpNames.has(tool.name) && (tool.exposure === "codemode" || tool.exposure === "deferred"))))
+			.map(tool => tool.name)) : undefined;
+		for (const name of missing) directMcpNames.delete(name);
+		const narrowed = missing.some(name => !retired?.has(name));
 		if (narrowed) {
 			// An explicit host/persona removal is authoritative. Never widen its new allowlist
 			// from stale optimizer state or helper-tool defaults.
@@ -713,6 +742,13 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 				if (!activeNames.has(name)) retainedToolNames.delete(name);
 			}
 			return;
+		}
+
+		for (const name of missing) {
+			permittedToolNames?.delete(name);
+			retainedToolNames.delete(name);
+			deactivatedToolNames.delete(name);
+			searchableToolNames.delete(name);
 		}
 
 		// Additive activation by Pi (for example its built-in tool_search) remains in scope.
@@ -731,20 +767,22 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 	const updatePermittedTools = (state: RuntimeSnapshot) => {
 		const allTools = pi.getAllTools();
 		const activeNames = new Set(pi.getActiveTools());
-		observeExternalToolSelection(activeNames);
+		observeExternalToolSelection(activeNames, allTools);
+		directMcpNames.clear();
 		const alwaysToolPrefixes = state.config.alwaysTools
 			.map((pattern) => pattern.trim().toLowerCase())
 			.filter((pattern) => pattern.length > 0);
 		permittedToolNames ??= new Set(activeNames);
 		for (const tool of allTools) {
 			const name = tool.name;
-			if (isHostHiddenTool(tool)) {
+			if (tool.exposure === "hidden") {
 				permittedToolNames.delete(name);
 				retainedToolNames.delete(name);
 				deactivatedToolNames.delete(name);
 				continue;
 			}
 			if (activeNames.has(name)) {
+				if (tool.exposure === "direct" && isMcpTool(name)) directMcpNames.add(name);
 				const newlyActive = !permittedToolNames.has(name);
 				const reactivated = deactivatedToolNames.delete(name);
 				if (newlyActive || reactivated) retainedToolNames.add(name);
@@ -775,7 +813,7 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		// A result stays a candidate once its own search activated it, or the next page's cursor would break.
 		if (includeExtensionDeferred) for (const { name } of allTools) if (!activeNames.has(name)) searchableToolNames.add(name);
 		return buildToolDiscoveryCatalog(allTools.filter((tool) =>
-			!isHostHiddenTool(tool)
+			tool.exposure !== "hidden"
 				&& (permittedToolNames?.has(tool.name)
 				|| (includeExtensionDeferred && canDiscoverSearchableTools(activeNames) && isExtensionSearchableTool(tool))),
 		), {
@@ -791,7 +829,7 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		observeExternalToolSelection(current);
 		const candidates: string[] = [];
 		for (const tool of pi.getAllTools()) {
-			if (isHostHiddenTool(tool)) continue;
+			if (tool.exposure === "hidden") continue;
 			if (!permittedToolNames?.has(tool.name)
 				&& !(canDiscoverSearchableTools(current) && isExtensionSearchableTool(tool))) continue;
 			if (requested.has(tool.name)) candidates.push(tool.name);
@@ -816,7 +854,7 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		const active = new Set(pi.getActiveTools());
 		for (const name of deactivatedToolNames) active.add(name);
 		const ordered = pi.getAllTools()
-			.filter((tool) => !isHostHiddenTool(tool) && active.has(tool.name))
+			.filter((tool) => tool.exposure !== "hidden" && active.has(tool.name))
 			.map((tool) => tool.name);
 		setActiveToolsByOptimizer(ordered);
 		deactivatedToolNames.clear();
@@ -959,7 +997,10 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		const ordered = pi.getAllTools().map((tool) => tool.name).filter((name) =>
 			permittedToolNames?.has(name) && active.has(name),
 		);
-		setActiveToolsByOptimizer(ordered);
+		// setActiveTools also rebuilds Pi's prompt, even for an identical loadout.
+		if (ordered.length !== current.length || ordered.some((name, i) => name !== current[i])) {
+			setActiveToolsByOptimizer(ordered);
+		}
 	};
 
 	/** Only a fully committed init gets a success receipt. */
@@ -1277,7 +1318,9 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 	/** Pi has restored the tools of this branch. Learn from it what the model has already seen. */
 	const resetToolSelection = (ctx: ExtensionContext): void => {
 		permittedToolNames = undefined;
-		lastObservedActiveNames = undefined;
+		// Preserve opt-in tools activated by a command before the first prompt too.
+		lastObservedActiveNames = new Set(pi.getActiveTools());
+		directMcpNames.clear();
 		externallyNarrowed = false;
 		deactivatedToolNames.clear();
 		retainedToolNames.clear();
@@ -1377,7 +1420,7 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 	});
 
 	pi.on("before_agent_start", (event, ctx) => {
-		clearSkillRegistry(); // the preceding turn's skills cannot authorize this turn's resolver
+		turnSkills = undefined; // Only immutable catalog metadata can survive a turn boundary.
 		systemPromptOptions = event.systemPromptOptions;
 		forcedProjection = undefined;
 		if (event.messageType === "user") latestPrompt = event.prompt;
@@ -1435,6 +1478,8 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		const results: Array<{ content: unknown; isError?: boolean }> = [];
 		messages.forEach((message, index) => {
 			if (message.role !== "toolResult" || RESOLVER_RESULT_TOOLS.has(message.toolName)) return;
+			// retrieve_output returns a text window; it cannot encode original block boundaries.
+			if (Array.isArray(message.content) && message.content.length !== 1) return;
 			positions.push(index);
 			results.push(message);
 		});
@@ -1494,7 +1539,8 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 		};
 		lastCatalogOutcome = forcedProjection ? { mode: "native", reason: "forced-projection-unconfirmed" } : transformed.catalogOutcome;
 		recordSkillSavings(forcedProjection ? 0 : transformed.removedChars);
-		maybeFlush(ctx);
+		// Persist the queued delta with the response (or on status/shutdown);
+		// do not wait for a stats lock before dispatching a provider request.
 		updateStatus(ctx);
 		const messages = forced === undefined ? transformed.next.messages : history;
 		return messages === event.messages ? undefined : { messages };
@@ -1519,9 +1565,9 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 			};
 		};
 		if (isOptimizerDisabled()) return;
-		if (turnSkills) {
-			// Pi reports each message once, when it is delivered. Replayed history is never counted again.
-			recordSkillUsage(ctx, collectSkillUsageEvidence([event.message], turnSkills.registry.skills.map((skill) => skill.name)).map(({ name }) => name));
+		if (turnSkills && (message.role === "user" || message.role === "assistant")) {
+			// Replayed history and tool output are not evidence.
+			recordSkillUsage(ctx, turnSkills.collectUsage([event.message]).map(({ name }) => name));
 		}
 		if (message.role !== "assistant" || !message.usage) return;
 		const config = getRuntimeConfig(ctx);
@@ -1728,7 +1774,7 @@ export default function skillOptimizer(pi: ExtensionAPI) {
 				`  profile:        ${profileSummary(state.profile)}`,
 				`  critical:       ${state.profile.critical.join(", ") || "none"}`,
 				`  usage prior:    ${prior.join(", ") || "none"}`,
-				`  usage history:  ${history.length} tracked, ${outside} outside current catalog`,
+				`  usage history:  ${state.usageProblem ? "unavailable: " + state.usageProblem : `${history.length} tracked, ${outside} outside current catalog`}`,
 				`  cache lifetime: requests ${cache.requests}, input ${cache.input}, output ${cache.output}, read ${cache.cacheRead}, write ${cache.cacheWrite}, cost ${cache.totalCost.toFixed(4)}`,
 				`  saved session:  ${totalSavings(sessionSaved)} chars (~${approxK(totalSavings(sessionSaved))} tok)`,
 				`  saved lifetime: ${totalSavings(saved)} chars (~${approxK(totalSavings(saved))} tok)`,

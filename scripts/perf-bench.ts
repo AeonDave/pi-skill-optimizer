@@ -1,9 +1,10 @@
 import { performance } from "node:perf_hooks";
 
 import { DEFAULT_CONFIG } from "../src/config.ts";
-import { normalizeRequest } from "../src/request.ts";
+import { deduplicateToolResultHistory } from "../src/history.ts";
+import { parseSkills } from "../src/skills.ts";
 import { optimizePayload } from "../src/optimize.ts";
-import { collectSkillUsageEvidence } from "../src/usage.ts";
+import { createUsageCollector } from "../src/usage.ts";
 
 function catalog(count: number): string {
 	const entries = Array.from({ length: count }, (_, index) => [
@@ -26,8 +27,11 @@ function payload(skillCount: number): unknown {
 }
 
 function measure(skillCount: number, iterations: number, request: unknown = payload(skillCount)): void {
+	// Match the hook's registry-ownership checks. Only the first invocation
+	// at a new catalog size is cold; later history fixtures reuse the same XML.
+	const config = { ...DEFAULT_CONFIG, skillSources: parseSkills(catalog(skillCount)) };
 	const startCold = performance.now();
-	const cold = optimizePayload(request, DEFAULT_CONFIG);
+	const cold = optimizePayload(request, config);
 	const coldMs = performance.now() - startCold;
 	if (cold.removedChars <= 0 || cold.catalogNames.length !== skillCount) {
 		throw new Error(`performance fixture failed for ${skillCount} skills`);
@@ -38,14 +42,14 @@ function measure(skillCount: number, iterations: number, request: unknown = payl
 	const samples: number[] = [];
 	for (let index = 0; index < iterations; index += 1) {
 		const start = performance.now();
-		const result = optimizePayload(request, DEFAULT_CONFIG);
+		const result = optimizePayload(request, config);
 		samples.push(performance.now() - start);
 		if (result.removedChars !== cold.removedChars) throw new Error("non-deterministic optimized size");
 	}
 	const steadyMs = samples.reduce((total, value) => total + value, 0) / samples.length;
 	samples.sort((left, right) => left - right);
 	const percentile = (fraction: number): number => samples[Math.ceil(samples.length * fraction) - 1];
-	console.log(`${skillCount} skills | cold ${coldMs.toFixed(2)} ms | steady ${steadyMs.toFixed(2)} ms | p50 ${percentile(0.5).toFixed(2)} ms | p95 ${percentile(0.95).toFixed(2)} ms | n=${iterations} | removed ${cold.removedChars} chars`);
+	console.log(`${skillCount} skills | first ${coldMs.toFixed(2)} ms | steady ${steadyMs.toFixed(2)} ms | p50 ${percentile(0.5).toFixed(2)} ms | p95 ${percentile(0.95).toFixed(2)} ms | n=${iterations} | removed ${cold.removedChars} chars`);
 }
 
 console.log(`Synthetic request latency | ${process.platform}/${process.arch} | Node ${process.version} | not UI/model latency`);
@@ -63,74 +67,37 @@ for (const count of [0, 256]) {
 	] });
 }
 
-/**
- * Usage evidence runs on every provider request over the whole selected skill
- * list, so its hot path is a latency gate, not only a correctness concern.
- * The fixture pins 200 human messages against 500 skills; the pre-fix shape
- * rebuilt one RegExp per (message, skill) pair and measured tens of ms.
- */
-const USAGE_SKILL_COUNT = 500;
-const USAGE_MESSAGE_COUNT = 200;
-const USAGE_ITERATIONS = 10;
-const USAGE_MAX_MS_PER_CALL = 25;
-
-function usageSkills(count: number): string[] {
-	return Array.from({ length: count }, (_, index) => `skill-${index}`);
-}
-
-function usageRequest(skillCount: number, messageCount: number): { payload: unknown; expected: number } {
-	const messages = Array.from({ length: messageCount }, (_, index) => ({
-		id: `message-${index}`,
-		role: "user",
-		content: `historical message ${index} about deterministic engineering support, verification, and bounded reading budgets`,
+/** Context also deduplicates results before optimizePayload. Time that work separately. */
+function measureHistory(duplicates: number): void {
+	const unique = Array.from({ length: 256 }, (_, i) => ({
+		toolName: "read", content: [{ type: "text", text: String(i).padEnd(24_000, "x") }],
 	}));
-	let expected = 0;
-	for (let index = 0; index < messages.length; index += 25) {
-		messages[index].content += ` /skill:skill-${index % skillCount}`;
-		expected += 1;
+	const results = [...unique, ...unique.slice(0, duplicates)];
+	const samples: number[] = [];
+	for (let i = 0; i <= 30; i++) {
+		const start = performance.now();
+		const result = deduplicateToolResultHistory(results, { maxArtifacts: 128 });
+		if (i) samples.push(performance.now() - start);
+		if (result.duplicates !== duplicates || result.artifacts.length !== duplicates) throw new Error("history coverage changed");
 	}
-	return { payload: { messages }, expected };
+	samples.sort((a, b) => a - b);
+	console.log(`History dedup | 256 unique x 24,000 chars + ${duplicates} copies | p50 ${samples[14].toFixed(2)} ms | p95 ${samples[28].toFixed(2)} ms`);
 }
+measureHistory(0);
+measureHistory(20);
 
-/** Timing-only reference of the pre-fix shape: one fresh RegExp per pair. */
-function legacyEvidence(payload: unknown, skills: readonly string[]): number {
-	const messages = normalizeRequest(payload).messages;
-	const selected = skills.map((name) => name.toLowerCase());
+// Pi emits message_end once per delivered message. Build the registry matcher once per turn.
+const names = Array.from({ length: 500 }, (_, i) => `skill-${i}`);
+const messages = Array.from({ length: 200 }, (_, i) => ({
+	role: "user", content: `Ordinary human message ${i} about deterministic engineering support${i % 25 ? "" : " /skill:skill-" + i}`,
+}));
+const start = performance.now();
+for (let i = 0; i < 10; i++) {
+	const collect = createUsageCollector(names);
 	let found = 0;
-	for (let index = 0; index < messages.length; index++) {
-		const message = messages[index];
-		if (message.role !== "user") continue;
-		const text = message.text.toLowerCase();
-		if (!text) continue;
-		for (const lower of selected) {
-			const escaped = lower.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-			if (new RegExp(`(^|[^a-z0-9:_-])(?:/skill:|/)?${escaped}($|[^a-z0-9:_-])`).test(text)) found++;
-		}
-	}
-	return found;
+	for (const message of messages) found += collect([message]).length;
+	if (found !== 8) throw new Error(`expected 8 explicit mentions, got ${found}`);
 }
-
-function measureUsageEvidence(): void {
-	const skills = usageSkills(USAGE_SKILL_COUNT);
-	const { payload, expected } = usageRequest(USAGE_SKILL_COUNT, USAGE_MESSAGE_COUNT);
-	const startNaive = performance.now();
-	const naiveFound = legacyEvidence(payload, skills);
-	const naiveMs = performance.now() - startNaive;
-
-	const first = collectSkillUsageEvidence(payload, skills);
-	if (first.length !== expected) throw new Error(`usage fixture expected ${expected} evidence entries, got ${first.length}`);
-	const start = performance.now();
-	for (let iteration = 0; iteration < USAGE_ITERATIONS; iteration++) {
-		const evidence = collectSkillUsageEvidence(payload, skills);
-		if (evidence.length !== expected) throw new Error("non-deterministic usage evidence count");
-	}
-	const perCallMs = (performance.now() - start) / USAGE_ITERATIONS;
-	if (naiveFound !== expected) throw new Error(`legacy fixture expected ${expected} matches, got ${naiveFound}`);
-	const speedup = (naiveMs / Math.max(perCallMs, 1e-6)).toFixed(1);
-	console.log(`usage evidence | ${skills.length} skills x ${USAGE_MESSAGE_COUNT} user messages | ${perCallMs.toFixed(2)} ms/call | naive pair-regex ${naiveMs.toFixed(2)} ms | ${speedup}x | n=${USAGE_ITERATIONS}`);
-	if (perCallMs > USAGE_MAX_MS_PER_CALL) {
-		throw new Error(`usage evidence ${perCallMs.toFixed(2)} ms/call exceeds ${USAGE_MAX_MS_PER_CALL} ms budget`);
-	}
-}
-
-measureUsageEvidence();
+const perRun = (performance.now() - start) / 10;
+console.log(`Usage | 500 skills x 200 delivered messages | ${perRun.toFixed(2)} ms per run including setup`);
+if (perRun > 25) throw new Error("usage evidence exceeded the 25 ms budget");

@@ -5,7 +5,7 @@ import {
   inspectStableSkillCatalog,
   renderStableSkillCatalog,
   renderSkillPrefetch,
-  parseSkills,
+  nativeCatalogRows,
   type Skill,
 } from "./skills.js";
 import {
@@ -14,16 +14,9 @@ import {
   extractRequestQuery,
   normalizeRequest,
 } from "./request.js";
-import { CATALOG_VERSION, renderTagDirectory, type CatalogMetadata, type createSkillCatalogBrowser } from "./catalog.ts";
+import { CATALOG_VERSION, renderTagDirectory, type createSkillCatalogBrowser } from "./catalog.ts";
+import type { SkillOptimizerProfile } from "./profile.ts";
 import { normalize } from "node:path";
-
-export interface OptimizeProfile {
-  critical: string[];
-  queries: Record<string, string[]>;
-  clusters: Record<string, string[]>;
-  negativeHints: Record<string, string[]>;
-  catalog?: CatalogMetadata;
-}
 
 export interface OptimizeConfig {
   catalogBudgetChars: number;
@@ -33,7 +26,7 @@ export interface OptimizeConfig {
   prefetchMax: number;
   prefetchBudgetChars: number;
   fuzzyCandidateLimit: number;
-  profile?: OptimizeProfile;
+  profile?: SkillOptimizerProfile;
   usagePrior?: Readonly<Record<string, number>> | ReadonlyMap<string, number>;
   alwaysSkills?: string[];
   excludeSkills?: string[];
@@ -82,6 +75,29 @@ export interface CatalogOutcome {
 }
 
 export const RECENT_SKILL_HINT_LIMIT = 8;
+
+// Exact Pi 1.12 formatSkillsForPrompt strings. Their replacement already provides
+// skill_search instructions; matching only the full preamble leaves other guidance alone.
+const NATIVE_SKILL_PREAMBLES = [
+  "Use the read tool to load a skill's file when the task matches its description.",
+  "Use bash to load a skill's file when the task matches its description.",
+  "Load a skill's file when the task matches its description.",
+].map((line) => [
+  "The following skills provide specialized instructions for specific tasks.",
+  line,
+  "Resolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.",
+  "",
+  "",
+].join("\n"));
+
+function nativeSkillPreambleStart(text: string, catalogStart: number): number {
+  if (!text.startsWith("<available_skills>\n", catalogStart)) return catalogStart;
+  for (const preamble of NATIVE_SKILL_PREAMBLES) {
+    const start = catalogStart - preamble.length;
+    if (start >= 0 && (start === 0 || text[start - 1] === "\n") && text.startsWith(preamble, start)) return start;
+  }
+  return catalogStart;
+}
 
 /**
  * Frozen usage receipt for catalog mode: names already loaded here, never a ranking
@@ -371,6 +387,7 @@ function uniqueInOrder(values: Iterable<string>): string[] {
 }
 
 function sameSourceLocation(left: string, right: string): boolean {
+  if (left === right) return true;
   const canonicalText = (value: string): string => {
     const path = normalize(value).replaceAll("\\", "/");
     return process.platform === "win32" ? path.toLowerCase() : path;
@@ -433,29 +450,49 @@ export function optimizePayload<T>(
     catalogOutcome = { mode: "native", reason };
   };
   const isExcluded = createSkillExclusionMatcher(config.excludeSkills);
-  const visitCatalogs = (text: string, visit: (block: string, skills: Skill[]) => string): string => {
-    if (!tagMetadata && !originalSkills) return visit(text, []);
-    return text.replace(/<available_skills\b[^>]*>([\s\S]*?)<\/available_skills>/gi, (block: string, inner: string) => {
-      if (inner.includes(AUTO_MARKER)) return block;
-      const skills = parseSkills(inner);
-      if (originalSkills) {
-        // Check ownership before exclusions so a wildcard cannot erase a foreign catalog.
-        for (const skill of skills) {
-          const registered = originalSkills.get(skill.name);
-          if (!registered) {
-            noteFallback("extension-catalog-unregistered");
-            return block;
-          }
-          if (registered.description.trim() !== skill.description
-            || (registered.location && (!skill.location || !sameSourceLocation(registered.location, skill.location)))) {
-            noteFallback("registry-mismatch");
-            return block;
-          }
+  type CatalogCheck = Skill[] | "extension-catalog-unregistered" | "registry-mismatch";
+  // Inspection and rendering share validation only within this request's host registry.
+  const checkedCatalogs = new Map<string, CatalogCheck>();
+  const checkCatalog = (block: string): CatalogCheck => {
+    const skills = nativeCatalogRows(block, config.excludeSkills);
+    if (originalSkills) {
+      // Check ownership before exclusions so a wildcard cannot erase a foreign catalog.
+      for (const skill of skills) {
+        const registered = originalSkills.get(skill.name);
+        if (!registered) return "extension-catalog-unregistered";
+        if (registered.description.trim() !== skill.description
+          || (registered.location && (!skill.location || !sameSourceLocation(registered.location, skill.location)))) {
+          return "registry-mismatch";
         }
       }
-      const eligible = tagMetadata && config.excludeSkills?.length ? skills.filter((skill) => !isExcluded(skill.name)) : skills;
-      return visit(block, eligible);
-    });
+    }
+    return tagMetadata && config.excludeSkills?.length ? skills.filter((skill) => !isExcluded(skill.name)) : skills;
+  };
+  const visitCatalogs = (text: string, visit: (block: string, skills: Skill[]) => string): string => {
+    if (!tagMetadata && !originalSkills) return visit(text, []);
+    let next = "";
+    let cursor = 0;
+    for (const match of text.matchAll(/<available_skills\b[^>]*>([\s\S]*?)<\/available_skills>/gi)) {
+      const [block, inner] = match;
+      if (inner.includes(AUTO_MARKER)) continue;
+      let checked = checkedCatalogs.get(block);
+      if (checked === undefined) {
+        checked = checkCatalog(block);
+        checkedCatalogs.set(block, checked);
+      }
+      if (typeof checked === "string") {
+        noteFallback(checked);
+        continue;
+      }
+      const replacement = visit(block, checked);
+      if (replacement === block) continue;
+      const offset = match.index;
+      const start = originalSkills ? nativeSkillPreambleStart(text, offset) : offset;
+      baseRemovedChars += offset - start;
+      next += text.slice(cursor, start) + replacement;
+      cursor = offset + block.length;
+    }
+    return cursor === 0 ? text : next + text.slice(cursor);
   };
   const inspect = (text: string): string => visitCatalogs(text, (block) => {
     const preview = inspectStableSkillCatalog(block, {
